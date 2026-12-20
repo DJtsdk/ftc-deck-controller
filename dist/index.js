@@ -141,6 +141,11 @@ function ScreenBlanker() {
 // ---- FTC robot map (PS4 type): shows the robot from the light bar link, tap to send it -----
 // Field: Pedro coordinates, 0..144 in, x right / y up at rotation 0. See steamdeck/README.md.
 const setTargetCall = callable("set_target");
+const setAllianceCall = callable("set_alliance");
+const setCornerCall = callable("set_corner");
+// Start corners, same order as DeckLink.Config.blueStarts/redStarts on the robot.
+const CORNERS = [[0, 0], [144, 0], [0, 144], [144, 144]];
+const ALLIANCE_COLORS = { RED: "#d32f2f", BLUE: "#1e63d6" };
 const clearTargetCall = callable("clear_target");
 const MAP_ROT_KEY = "ftc-deck-controller.mapRotation";
 const FIELD = 144;
@@ -276,6 +281,49 @@ function FieldMap() {
         },
     }, label);
 
+    // ---- robot in INIT: alliance, then start corner. A button shows "..." until the robot
+    // sends it back on the light bar (it also rumbles the Deck), then a check mark.
+    const smallButton = (label, onClick, style) => h("div", {
+        onClick, style: {
+            padding: "12px 8px", margin: "6px 0", borderRadius: 10, background: "#3d4450", color: "#fff",
+            fontSize: 18, fontWeight: 700, textAlign: "center", userSelect: "none", boxSizing: "border-box", ...style,
+        },
+    }, label);
+    const pending = robot && robot.pending;
+    const setupPanel = () => {
+        const alliance = robot && robot.alliance;
+        const allianceButton = (name, cmd) => {
+            const on = alliance === name, waiting = pending === cmd;
+            return smallButton((on ? "\u2713 " : "") + name + (waiting ? " \u2026" : ""), () => setAllianceCall(name), {
+                flex: 1, margin: "0 4px", background: on ? ALLIANCE_COLORS[name] : "#2a2f37",
+                border: `3px solid ${ALLIANCE_COLORS[name]}`,
+            });
+        };
+        // corner buttons laid out where each corner is on screen (follows Rotate map)
+        const cells = [null, null, null, null];
+        CORNERS.forEach(([cx, cy], i) => {
+            const [u, v] = fieldToSvg(cx, cy, rot);
+            cells[(v < FIELD / 2 ? 0 : 2) + (u < FIELD / 2 ? 0 : 1)] = i;
+        });
+        const arrows = ["\u2196", "\u2197", "\u2199", "\u2198"];
+        const cornerButton = (i, cell) => {
+            const on = robot && robot.corner === i, waiting = pending === 3 + i;
+            return smallButton(`${on ? "\u2713" : arrows[cell]} Corner${waiting ? " \u2026" : ""}`,
+                () => alliance && setCornerCall(i), {
+                    width: "calc(50% - 8px)", margin: 4, opacity: alliance ? 1 : 0.35,
+                    background: on ? "#2e7d32" : "#3d4450",
+                });
+        };
+        return h("div", { style: { margin: "4px 0 6px" } },
+            h("div", { style: { fontSize: 15, color: "#8b929c", margin: "4px 0" } }, "1. Alliance"),
+            h("div", { style: { display: "flex", margin: "0 -4px" } },
+                allianceButton("RED", 1), allianceButton("BLUE", 2)),
+            h("div", { style: { fontSize: 15, color: "#8b929c", margin: "10px 0 4px" } },
+                alliance ? "2. Start corner" : "2. Start corner (pick an alliance first)"),
+            h("div", { style: { display: "flex", flexWrap: "wrap", margin: "0 -4px" } },
+                ...cells.map((i, cell) => cornerButton(i, cell))));
+    };
+
     const line = (label, value) => h("div", { style: { fontSize: 18, margin: "4px 0", color: "#c7ccd4" } },
         h("span", { style: { color: "#8b929c" } }, label + "  "), value);
 
@@ -293,11 +341,11 @@ function FieldMap() {
             line("Robot", pose ? `(${pose.x.toFixed(0)}, ${pose.y.toFixed(0)}) ${pose.heading.toFixed(0)}°` : "-"),
             line(setup ? "Start" : "Target", target ? `(${target.x.toFixed(0)}, ${target.y.toFixed(0)})${target.heading != null ? " " + target.heading.toFixed(0) + "°" : ""}` : "-"),
             h("div", { style: { fontSize: 15, color: setup ? "#d9b8ff" : "#8b929c", margin: "10px 0 6px" } }, setup
-                ? "Robot is in INIT: tap where the robot is sitting. Drag = which way it faces. That's where Pedro starts."
+                ? "Robot is in INIT. Pick alliance + corner, or tap the map where the robot is (drag = facing)."
                 : "Tap = drive there. Drag = drive there and face that way. Any stick = driver takes over."),
-            panelButton("STOP", () => clearTargetCall(), "#c62828"),
-            panelButton(`Rotate map (${rot}°)`, rotate),
-            panelButton("Screen off", () => toggleScreen$1())));
+            setup ? setupPanel() : panelButton("STOP", () => clearTargetCall(), "#c62828"),
+            setup ? smallButton(`Rotate map (${rot}°)`, rotate) : panelButton(`Rotate map (${rot}°)`, rotate),
+            setup ? smallButton("Screen off", () => toggleScreen$1()) : panelButton("Screen off", () => toggleScreen$1())));
 }
 
 // ---- FTC Deck Controller: updates from GitHub releases, in Game Mode --------------------------

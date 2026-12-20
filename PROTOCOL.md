@@ -62,3 +62,19 @@ How the robot reacts:
    - **If the map says "No robot link":** the Driver Station isn't sending light bar colors to the Deck. Touch `/run/sdcd-debug` on the Deck (`sudo touch /run/sdcd-debug`), restart controller mode, and check the plugin log in `~/homebrew/logs/ftc-deck-controller/` for output reports.
 2. **Tune Pedro first.** The Foresight values in `Constants` are still placeholders. Go-to won't drive well until the **Foresight Tuner** and **Tests** are done.
 3. In **Swerve TeleOp**, with lots of space and a hand near the stop button: tap a point a few feet away. The robot should drive there, and touching a stick should stop it immediately.
+
+## Setup buttons (robot in INIT)
+
+While the robot reports SETUP, the Deck shows alliance and start-corner buttons.
+
+**Deck → robot:** a button is touchpad **finger 2 down with finger 1 up**. Finger 2's x is the button: `button = round((x + 1) / 2 * 16)` with x in -1..1. Buttons: `1` RED, `2` BLUE, `3..6` start corner 0..3 (0 = bottom-left (0, 0), 1 = bottom-right (144, 0), 2 = top-left (0, 144), 3 = top-right (144, 144), map at 0°). The Deck holds the button until the robot confirms it, or for 1.5 s.
+
+**Robot → Deck:** a SETUP INFO frame, sent in place of every other STATUS frame while in SETUP:
+
+| Channel | Bits | Meaning |
+|---|---|---|
+| R | `10000110` | Magic: bit 7 set, low 4 bits `0110` |
+| G | 0..2 | Alliance: 0 none, 1 red, 2 blue |
+| B | 0..4 | Start corner + 1 (0 = none) |
+
+The robot also rumbles the controller (`ackRumbleMs`, 250 ms) each time it takes a button. A corner is ignored until an alliance is picked. Start poses for each corner come from `DeckLink.Config.blueStarts` / `redStarts`.

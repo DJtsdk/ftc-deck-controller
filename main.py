@@ -147,6 +147,15 @@ class Plugin:
     async def clear_target(self):
         await self._send({"cmd": "clear_target"})
 
+    # Robot in INIT: alliance and start corner buttons
+    async def set_alliance(self, alliance: str):
+        if alliance in ("RED", "BLUE"):
+            await self._send({"cmd": "setup", "alliance": alliance})
+
+    async def set_corner(self, corner: int):
+        if isinstance(corner, int) and 0 <= corner <= 3:
+            await self._send({"cmd": "setup", "corner": corner})
+
     # ---- updates (from the GitHub releases; see sdcd/update.py) -------------
 
     async def check_update(self) -> dict:

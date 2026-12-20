@@ -9,6 +9,7 @@ Talks to the Decky plugin over stdio using JSON lines:
                     "keep_awake": bool, "switch_deck_layout": bool, "robot_map": bool}
                    {"cmd": "target", "x": float, "y": float, "heading": float | null}  (FTC robot)
                    {"cmd": "clear_target"}
+                   {"cmd": "setup", "alliance": "RED" | "BLUE"} or {"cmd": "setup", "corner": 0..3}
   stdout events:   {"type": "state", ...} | {"type": "error", "message": str}
                    {"type": "stopped", "reason": str}
                    {"type": "robot", ...}  (FTC robot link, see ftc.RobotLink.snapshot)
@@ -189,6 +190,13 @@ class Daemon:
                     pass
                 if self.link:
                     self.link.notify_input()  # send the new touch right away
+            elif cmd == "setup":
+                if msg.get("alliance") in ("RED", "BLUE"):
+                    self.robot.send_alliance(msg["alliance"])
+                elif isinstance(msg.get("corner"), int):
+                    self.robot.send_corner(msg["corner"])
+                if self.link:
+                    self.link.notify_input()
             elif cmd == "clear_target":
                 self.robot.clear_target()
                 if self.link:

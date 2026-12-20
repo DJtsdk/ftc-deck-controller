@@ -29,6 +29,14 @@ CANCEL_GRACE = 0.6
 # In SETUP (robot in INIT), a tap sets the robot's start position. Once the robot reports a
 # start within this many inches of the tap, it has it: lift the finger.
 SETUP_ACK_IN = 1.5
+# SETUP INFO frame (robot in INIT): R = 1xxx0110, G = alliance, B = start corner + 1.
+SETUP_MAGIC = 0b0110
+ALLIANCES = {1: "RED", 2: "BLUE"}
+# Deck buttons go out as finger 2 alone; its x across the pad (0..CMD_LEVELS) is the button.
+CMD_LEVELS = 16
+CMD_RED, CMD_BLUE, CMD_CORNER0 = 1, 2, 3
+# A button stays pressed until the robot shows it took it, or this long (s).
+CMD_TIMEOUT = 1.5
 
 
 @dataclass
@@ -36,6 +44,12 @@ class RobotPose:
     x: float            # field inches, 0..144
     y: float            # field inches, 0..144
     heading_deg: float  # 0..360, counterclockwise, 0 = +x
+
+
+@dataclass
+class RobotSetup:
+    alliance: Optional[str]   # "RED", "BLUE" or None
+    corner: Optional[int]     # 0..3 or None
 
 
 @dataclass
@@ -68,6 +82,8 @@ def decode_frame(r: int, g: int, b: int):
 
     if r & 0x80 == 0:
         return RobotPose(inches(g), inches(b), (r & 0x7F) / 128.0 * 360.0)
+    if r & 0x0F == SETUP_MAGIC:
+        return RobotSetup(ALLIANCES.get(g), b - 1 if 1 <= b <= 4 else None)
     if r & 0x0F != STATUS_MAGIC:
         return None
     state = STATES.get((r >> 4) & 0x07, "UNKNOWN")
@@ -95,6 +111,12 @@ def heading_to_touch(heading_deg: float) -> Tuple[int, int]:
     return round(nx * (TOUCH_W - 1)), round((1.0 - ny) * (TOUCH_H - 1))
 
 
+def command_to_touch(cmd: int) -> Tuple[int, int]:
+    """A Deck button -> finger 2 point (x = button, y = middle). The robot reads it back with
+    round((x + 1) / 2 * CMD_LEVELS)."""
+    return round(cmd / CMD_LEVELS * (TOUCH_W - 1)), (TOUCH_H - 1) // 2
+
+
 def ds4_touch_bytes(finger: Optional[Tuple[int, int]], touch_id: int) -> bytes:
     """One DualShock 4 touch point (4 bytes): bit 7 of byte 0 set = NOT touching, bits 0..6 =
     touch id, then 12-bit x and 12-bit y."""
@@ -114,6 +136,8 @@ class RobotLink:
         self._touch_id = 0
         self._target_time = 0.0
         self.frames = 0
+        self.setup: Optional[RobotSetup] = None
+        self._command: Optional[Tuple[int, float]] = None  # (button, time sent)
 
     def on_output_report(self, report: bytes):
         rgb = lightbar_from_output_report(report)
@@ -132,9 +156,42 @@ class RobotLink:
                         and math.hypot(frame.target_x - self._target[0],
                                        frame.target_y - self._target[1]) < SETUP_ACK_IN):
                     self._target = None
+            elif isinstance(frame, RobotSetup):
+                self.setup = frame
+                if self._command is not None and self._command_done(frame):
+                    self._command = None
             elif isinstance(frame, RobotPose) and self._connected():
                 self.pose = frame
                 self.frames += 1
+
+    def _command_done(self, s: RobotSetup) -> bool:
+        cmd = self._command[0]
+        if cmd == CMD_RED:
+            return s.alliance == "RED"
+        if cmd == CMD_BLUE:
+            return s.alliance == "BLUE"
+        return s.corner == cmd - CMD_CORNER0
+
+    def send_alliance(self, alliance: str):
+        self._send_command(CMD_RED if alliance.upper() == "RED" else CMD_BLUE)
+
+    def send_corner(self, corner: int):
+        if 0 <= corner <= 3:
+            self._send_command(CMD_CORNER0 + corner)
+
+    def _send_command(self, cmd: int):
+        with self._lock:
+            self._target = None  # a button is finger 2 alone
+            self._command = (cmd, time.monotonic())
+            self._touch_id = (self._touch_id + 1) & 0x7F
+
+    def _active_command(self) -> Optional[int]:
+        if self._command is None:
+            return None
+        if time.monotonic() - self._command[1] > CMD_TIMEOUT:
+            self._command = None  # the robot didn't take it: let go
+            return None
+        return self._command[0]
 
     def _connected(self) -> bool:
         # Without recent status frames, the color is the Driver Station's own, not ours.
@@ -149,6 +206,7 @@ class RobotLink:
             self._target = (float(x_in), float(y_in), None if heading_deg is None else float(heading_deg))
             self._touch_id = (self._touch_id + 1) & 0x7F
             self._target_time = time.monotonic()
+            self._command = None
 
     def clear_target(self):
         with self._lock:
@@ -159,7 +217,8 @@ class RobotLink:
         down while the target is active; lifting it cancels on the robot."""
         with self._lock:
             if self._target is None:
-                return None, None, self._touch_id
+                cmd = self._active_command()
+                return None, (None if cmd is None else command_to_touch(cmd)), self._touch_id
             x, y, h = self._target
             return field_to_touch(x, y), (None if h is None else heading_to_touch(h)), self._touch_id
 
@@ -175,6 +234,9 @@ class RobotLink:
                 "state": self.status.state if connected and self.status else None,
                 "robot_target": None if not (connected and self.status and self.status.target_x is not None)
                 else {"x": round(self.status.target_x, 1), "y": round(self.status.target_y, 1)},
+                "alliance": self.setup.alliance if connected and self.setup else None,
+                "corner": self.setup.corner if connected and self.setup else None,
+                "pending": self._command[0] if self._command else None,
                 "target": None if self._target is None else
                 {"x": self._target[0], "y": self._target[1], "heading": self._target[2]},
             }
@@ -215,4 +277,20 @@ if __name__ == "__main__":
     link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, 0x80 | (4 << 4) | STATUS_MAGIC,
                                  round(30 / FIELD_IN * 255), round(40 / FIELD_IN * 255), 0, 0]))
     assert link.touch_fingers()[0] is None and link.snapshot()["state"] == "SETUP"
+
+    # Buttons: finger 2 alone until the robot's SETUP INFO frame shows it
+    link.send_alliance("BLUE")
+    f1, f2, _ = link.touch_fingers()
+    assert f1 is None and f2 == command_to_touch(CMD_BLUE)
+    assert round((f2[0] / (TOUCH_W - 1) * 2 - 1 + 1) / 2 * CMD_LEVELS) == CMD_BLUE  # robot decode
+    link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, 0x80 | SETUP_MAGIC, 2, 0, 0, 0]))
+    assert link.touch_fingers()[1] is None and link.snapshot()["alliance"] == "BLUE"
+    link.send_corner(2)
+    assert link.touch_fingers()[1] == command_to_touch(CMD_CORNER0 + 2)
+    link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, 0x80 | SETUP_MAGIC, 2, 3, 0, 0]))
+    snap = link.snapshot()
+    assert link.touch_fingers()[1] is None and snap["corner"] == 2 and snap["pending"] is None, snap
+    link.send_corner(1)
+    link._command = (link._command[0], time.monotonic() - CMD_TIMEOUT - 0.1)
+    assert link.touch_fingers()[1] is None  # timed out
     print("ok")
