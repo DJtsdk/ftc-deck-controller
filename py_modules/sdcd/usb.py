@@ -6,6 +6,7 @@ but the firmware applies the copy in `AmdSetup` at boot, which is writable from 
 OS. So the switch is: change one byte there, then restart. The byte's position is
 specific to each BIOS version, so only known versions can be switched from here.
 """
+import errno
 import fcntl
 import logging
 import os
@@ -129,6 +130,10 @@ INTERVAL = 4  # bInterval at high speed: 2^(4-1) x 125 us = 1 ms
 # userspace_req u8 (0 = answer every future request), length u16, data[64], pad[4].
 GADGET_HID_WRITE_GET_REPORT = 0x40000000 | (72 << 16) | (ord("g") << 8) | 0x42
 FEATURE_REPORTS = (0x05, 0x09, 0x20)
+# Older version of the same f_hid feature, in Valve's 6.11 kernel (LCD Deck): struct
+# { u16 length; u8 data[64]; } (66 bytes). The kernel answers EVERY GET_REPORT right away with
+# the one buffer last written, whatever report ID the host asked for.
+VALVE_WRITE_GET_REPORT = 0x40000000 | (66 << 16) | (ord("g") << 8) | 0x42
 
 
 def _write(path: Path, value):
@@ -216,11 +221,25 @@ def host_connected() -> bool:
 
 def open_hidg(profile: Profile, mac: bytes) -> int:
     fd = os.open(HIDG, os.O_RDWR | os.O_NONBLOCK)
-    for report_id in getattr(profile, "feature_ids", FEATURE_REPORTS):
-        data = profile.feature_report(report_id, mac)
+    try:
+        for report_id in getattr(profile, "feature_ids", FEATURE_REPORTS):
+            data = profile.feature_report(report_id, mac)
+            if data:
+                fcntl.ioctl(fd, GADGET_HID_WRITE_GET_REPORT,
+                            struct.pack("<BBH64s4x", report_id, 0, len(data), data))
+    except OSError as e:
+        if e.errno != errno.ENOTTY:
+            raise
+        # Older kernel: one answer for every feature report. Profiles that can, give one
+        # report laid out to serve all the IDs the host asks for.
+        combined = getattr(profile, "combined_feature_report", None)
+        data = combined(mac) if combined else None
+        if data is None:
+            ids = getattr(profile, "feature_ids", FEATURE_REPORTS)
+            data = profile.feature_report(ids[0], mac) if ids else None
         if data:
-            fcntl.ioctl(fd, GADGET_HID_WRITE_GET_REPORT,
-                        struct.pack("<BBH64s4x", report_id, 0, len(data), data))
+            fcntl.ioctl(fd, VALVE_WRITE_GET_REPORT, struct.pack("<H64s", len(data), data))
+            log.info("older kernel: one shared feature report (%d bytes)", len(data))
     return fd
 
 

@@ -139,6 +139,20 @@ class DualShock4(Profile):
             return None
         return bytes(r)
 
+    def combined_feature_report(self, mac: bytes) -> bytes:
+        """One 64-byte answer for every feature report, for kernels that can only give one
+        (see usb.VALVE_WRITE_GET_REPORT). The DS4 reports don't overlap:
+          0x02 calibration: bytes 1..34 (gyro bias 1..6 = 0, then plus/minus, speed, accel)
+          0x81 / 0x12 MAC:  bytes 1..6 -> 00:00:00:00:00:00 (same zero bytes as the bias)
+          0xA3 firmware:    hardware version at 35, firmware version at 41
+        The drivers ask for 37 / 7 / 16 / 49 bytes and get that much of this. Byte 0 is the
+        report ID; Linux's older hid-sony driver doesn't check it."""
+        r = bytearray(64)
+        r[0:37] = self.feature_report(0x02, bytes(6))
+        a3 = self.feature_report(0xA3, bytes(6))
+        r[35:43] = a3[35:43]
+        return bytes(r)
+
     def usb_report(self, report: bytes) -> bytes:
         return report  # encode() already builds the USB report
 
