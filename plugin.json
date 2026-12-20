@@ -1,0 +1,17 @@
+{
+  "name": "FTC Deck Controller",
+  "author": "jmedina21",
+  "flags": [
+    "root"
+  ],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "controller",
+      "ftc",
+      "root"
+    ],
+    "description": "The Deck as a wired PS4 controller for an FTC Driver Hub, with a live robot map (tap to drive). Based on Deck as Controller by jmedina21.",
+    "image": ""
+  }
+}

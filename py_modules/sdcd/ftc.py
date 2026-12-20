@@ -1,0 +1,203 @@
+"""FTC robot link: the robot's position comes in on the light bar, tapped targets go out on
+the touchpad. The robot side is TeamCode/.../deck/DeckLink.java; protocol: steamdeck/README.md.
+
+    link = RobotLink()
+    link.on_output_report(msg)          # every output report the host sends the controller
+    link.snapshot()                     # what the map shows
+    link.set_target(x, y, heading_deg)  # a tap on the map (field inches)
+    link.clear_target()                 # STOP
+    link.touch_fingers()                # (finger1, finger2) for the input report touchpad
+"""
+import math
+import threading
+import time
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+FIELD_IN = 144.0
+
+# DualShock 4 touchpad raw range.
+TOUCH_W = 1920
+TOUCH_H = 943
+
+STATES = {0: "MANUAL", 1: "DRIVING", 2: "ARRIVED", 3: "CANCELLED"}
+STATUS_MAGIC = 0b1010
+LINK_TIMEOUT = 1.0  # s without a status frame = no robot OpMode running the link
+# A CANCELLED status this long after a tap means the driver took over: drop our target too.
+# (Shorter could be a CANCELLED left over from before the tap reached the robot.)
+CANCEL_GRACE = 0.6
+
+
+@dataclass
+class RobotPose:
+    x: float            # field inches, 0..144
+    y: float            # field inches, 0..144
+    heading_deg: float  # 0..360, counterclockwise, 0 = +x
+
+
+@dataclass
+class RobotStatus:
+    state: str
+    target_x: Optional[float]
+    target_y: Optional[float]
+
+
+# ---- robot -> deck ----------------------------------------------------------------------------
+
+def lightbar_from_output_report(report: bytes) -> Optional[Tuple[int, int, int]]:
+    """The light bar RGB in a USB output report (report[0] = report ID), or None."""
+    if not report:
+        return None
+    rid = report[0]
+    if rid == 0x05 and len(report) >= 9:
+        # DualShock 4: [05, flags, 04, 00, rumbleR, rumbleL, R, G, B, flashOn, flashOff, ...]
+        return (report[6], report[7], report[8]) if report[1] & 0x02 else None
+    if rid == 0x02 and len(report) >= 48:
+        # DualSense: valid_flag1 (byte 2) bit 2 = light bar valid, RGB at bytes 45..47
+        return (report[45], report[46], report[47]) if report[2] & 0x04 else None
+    return None
+
+
+def decode_frame(r: int, g: int, b: int):
+    """One light bar color -> RobotPose, RobotStatus, or None (not one of our frames)."""
+    def inches(v):
+        return v / 255.0 * FIELD_IN
+
+    if r & 0x80 == 0:
+        return RobotPose(inches(g), inches(b), (r & 0x7F) / 128.0 * 360.0)
+    if r & 0x0F != STATUS_MAGIC:
+        return None
+    state = STATES.get((r >> 4) & 0x07, "UNKNOWN")
+    if g == 0 and b == 0:
+        return RobotStatus(state, None, None)
+    return RobotStatus(state, inches(g), inches(b))
+
+
+# ---- deck -> robot ----------------------------------------------------------------------------
+
+def field_to_touch(x_in: float, y_in: float) -> Tuple[int, int]:
+    """Field inches -> raw touchpad point. Field x runs left->right, field y bottom->top.
+    (If the robot's "Deck Link Test" shows y mirrored, set Constants.deck.flipTouchY on the robot.)"""
+    nx = max(0.0, min(1.0, x_in / FIELD_IN))
+    ny = max(0.0, min(1.0, y_in / FIELD_IN))
+    return round(nx * (TOUCH_W - 1)), round((1.0 - ny) * (TOUCH_H - 1))
+
+
+def heading_to_touch(heading_deg: float) -> Tuple[int, int]:
+    """Target heading -> finger 2: a point 90% of the way from the touchpad center toward the
+    heading direction (the robot reads it with atan2)."""
+    h = math.radians(heading_deg)
+    nx = 0.5 + 0.45 * math.cos(h)
+    ny = 0.5 + 0.45 * math.sin(h)
+    return round(nx * (TOUCH_W - 1)), round((1.0 - ny) * (TOUCH_H - 1))
+
+
+def ds4_touch_bytes(finger: Optional[Tuple[int, int]], touch_id: int) -> bytes:
+    """One DualShock 4 touch point (4 bytes): bit 7 of byte 0 set = NOT touching, bits 0..6 =
+    touch id, then 12-bit x and 12-bit y."""
+    if finger is None:
+        return bytes([0x80 | (touch_id & 0x7F), 0, 0, 0])
+    x, y = finger
+    return bytes([touch_id & 0x7F, x & 0xFF, ((x >> 8) & 0x0F) | ((y & 0x0F) << 4), (y >> 4) & 0xFF])
+
+
+class RobotLink:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.pose: Optional[RobotPose] = None
+        self.status: Optional[RobotStatus] = None
+        self.last_status_time = 0.0
+        self._target: Optional[Tuple[float, float, Optional[float]]] = None
+        self._touch_id = 0
+        self._target_time = 0.0
+        self.frames = 0
+
+    def on_output_report(self, report: bytes):
+        rgb = lightbar_from_output_report(report)
+        if rgb is None:
+            return
+        frame = decode_frame(*rgb)
+        with self._lock:
+            if isinstance(frame, RobotStatus):
+                self.status = frame
+                self.last_status_time = time.monotonic()
+                self.frames += 1
+                if (frame.state == "CANCELLED" and self._target is not None
+                        and self.last_status_time - self._target_time > CANCEL_GRACE):
+                    self._target = None
+            elif isinstance(frame, RobotPose) and self._connected():
+                self.pose = frame
+                self.frames += 1
+
+    def _connected(self) -> bool:
+        # Without recent status frames, the color is the Driver Station's own, not ours.
+        return time.monotonic() - self.last_status_time < LINK_TIMEOUT
+
+    def connected(self) -> bool:
+        with self._lock:
+            return self._connected()
+
+    def set_target(self, x_in: float, y_in: float, heading_deg: Optional[float] = None):
+        with self._lock:
+            self._target = (float(x_in), float(y_in), None if heading_deg is None else float(heading_deg))
+            self._touch_id = (self._touch_id + 1) & 0x7F
+            self._target_time = time.monotonic()
+
+    def clear_target(self):
+        with self._lock:
+            self._target = None
+
+    def touch_fingers(self):
+        """(finger1, finger2, touch_id): fingers are None (up) or raw (x, y). Finger 1 stays
+        down while the target is active; lifting it cancels on the robot."""
+        with self._lock:
+            if self._target is None:
+                return None, None, self._touch_id
+            x, y, h = self._target
+            return field_to_touch(x, y), (None if h is None else heading_to_touch(h)), self._touch_id
+
+    def snapshot(self) -> dict:
+        """For the map on the Deck screen."""
+        with self._lock:
+            connected = self._connected()
+            return {
+                "connected": connected,
+                "pose": None if not (connected and self.pose) else
+                {"x": round(self.pose.x, 1), "y": round(self.pose.y, 1),
+                 "heading": round(self.pose.heading_deg, 1)},
+                "state": self.status.state if connected and self.status else None,
+                "robot_target": None if not (connected and self.status and self.status.target_x is not None)
+                else {"x": round(self.status.target_x, 1), "y": round(self.status.target_y, 1)},
+                "target": None if self._target is None else
+                {"x": self._target[0], "y": self._target[1], "heading": self._target[2]},
+            }
+
+
+# ---- self test: python3 -m sdcd.ftc -----------------------------------------------------------
+if __name__ == "__main__":
+    def encode_pose(x, y, h_deg):  # must match DeckLink.encodePose on the robot
+        h = round((h_deg % 360) / 360 * 128) & 0x7F
+        return h, round(x / FIELD_IN * 255), round(y / FIELD_IN * 255)
+
+    p = decode_frame(*encode_pose(36, 108, 90))
+    assert isinstance(p, RobotPose) and abs(p.x - 36) < 0.6 and abs(p.y - 108) < 0.6 and abs(p.heading_deg - 90) < 3, p
+    s = decode_frame(0x80 | (1 << 4) | STATUS_MAGIC, 128, 64)
+    assert isinstance(s, RobotStatus) and s.state == "DRIVING", s
+    assert decode_frame(0x80, 0, 255) is None
+    assert lightbar_from_output_report(bytes([0x05, 0x07, 0x04, 0, 0, 0, 10, 20, 30, 0, 0])) == (10, 20, 30)
+    assert field_to_touch(0, 144) == (0, 0) and field_to_touch(144, 0) == (TOUCH_W - 1, TOUCH_H - 1)
+    assert ds4_touch_bytes((1919, 942), 5) == bytes([5, 0x7F, 0xE7, 0x3A])
+
+    link = RobotLink()
+    link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, *encode_pose(10, 10, 0), 0, 0]))
+    assert link.snapshot()["pose"] is None          # no status frame yet: ignored
+    link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, 0x80 | STATUS_MAGIC, 0, 0, 0, 0]))
+    link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, *encode_pose(10, 10, 0), 0, 0]))
+    snap = link.snapshot()
+    assert snap["connected"] and snap["state"] == "MANUAL" and abs(snap["pose"]["x"] - 10) < 0.6, snap
+    link.set_target(72, 72, 90)
+    f1, f2, _ = link.touch_fingers()
+    assert f1 == field_to_touch(72, 72) and f2 is not None
+    link.clear_target()
+    assert link.touch_fingers()[:2] == (None, None)
+    print("ok")

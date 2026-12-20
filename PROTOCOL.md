@@ -1,0 +1,64 @@
+# Robot ↔ Deck protocol
+
+Robot side: `DeckLink.java` (team robot code). Deck side: `py_modules/sdcd/ftc.py` and `profiles/dualshock4.py`.
+
+---
+
+## Field coordinates
+
+Pedro field coordinates: **0–144 inches** on both axes, heading in degrees **counterclockwise from +x**.
+
+The robot only knows where it is on the field if TeleOp starts it in the right place. Set `Constants.teleOp.startX / startY / startHeadingDeg` to match where the robot starts, facing away from the driver.
+
+---
+
+## Robot → Deck: light bar frames
+
+Every light bar color (R, G, B, each 0–255) is **one complete frame**. A frame never depends on the one before it, so repeated or missed colors don't matter. The robot sends about **20 frames per second**, and every 4th one is a status frame.
+
+### POSE frame (R bit 7 = 0)
+| Byte | Bits | Meaning |
+|---|---|---|
+| R | `0hhhhhhh` | heading = h / 128 × 360° (2.8° steps) |
+| G | 0–255 | x = G / 255 × 144 in (0.56 in steps) |
+| B | 0–255 | y = B / 255 × 144 in |
+
+### STATUS frame (R bit 7 = 1)
+| Byte | Bits | Meaning |
+|---|---|---|
+| R | `1sss1010` | `sss` = state: 0 MANUAL, 1 DRIVING, 2 ARRIVED, 3 CANCELLED. The low 4 bits are always `1010` |
+| G, B | 0–255 | the current target's x, y (same scale as POSE). 0, 0 = no target |
+
+**Only trust POSE frames when a STATUS frame arrived in the last second.** When no OpMode is running the link, the Driver Station sets its own light bar colors, and those would decode as junk poses.
+
+### Where the color shows up on the Deck
+The Driver Station sends the color to the controller as USB output report `0x05`: `[05, flags, 04, 00, rumbleR, rumbleL, R, G, B, ...]`. The color is valid when `flags & 0x02`. The plugin reads it from `/dev/hidg0` (`usb.Link._rx_loop` → `ftc.RobotLink.on_output_report`).
+
+---
+
+## Deck → Robot: touchpad
+
+| Finger | Meaning |
+|---|---|
+| **Finger 1 down** | Go to this field point: touchpad x left→right = field x 0→144, touchpad y **bottom→top** = field y 0→144 |
+| **Finger 2 down** (optional) | Target heading: the direction from the touchpad center to finger 2 |
+| **Finger 1 lifted** | Cancel: the robot stops and goes back to manual |
+
+How the robot reacts:
+- A new drive starts when finger 1 **goes down**, or **moves more than 1 inch**. To send the same spot twice, lift finger 1 for at least one report in between.
+- **Keep finger 1 down** for as long as the target should stay active. The robot holds the target after it arrives.
+- **Moving any stick on the controller cancels**, and the driver takes over right away.
+- Targets are kept 9 in from the walls (`Constants.deck.wallMargin`).
+
+**DualShock 4 USB input report (0x01):** finger 1 is at bytes 35–38 and finger 2 at 39–42 (byte 34 is the packet counter). Each touch point is `[bit7 = 1 if NOT touching | touch id, x low 8, x high 4 | y low 4 << 4, y high 8]`, with x 0–1919 and y 0–942 (y = 0 at the top).
+
+---
+
+## Testing order
+
+1. Run **Deck Link Test** (Steam Deck group) on the robot. **Nothing moves.**
+   - The Deck map should show a fake robot driving counterclockwise circles. Hold **A** and it should freeze at (36, 108), facing 90° (up, toward +y, with the map at 0°).
+   - Tap the map. The Driver Hub shows the raw touch values and the decoded field point. If the point comes out mirrored top-to-bottom, set `Constants.deck.flipTouchY = true`.
+   - **If the map says "No robot link":** the Driver Station isn't sending light bar colors to the Deck. Touch `/run/sdcd-debug` on the Deck (`sudo touch /run/sdcd-debug`), restart controller mode, and check the plugin log in `~/homebrew/logs/ftc-deck-controller/` for output reports.
+2. **Tune Pedro first.** The Foresight values in `Constants` are still placeholders. Go-to won't drive well until the **Foresight Tuner** and **Tests** are done.
+3. In **Swerve TeleOp**, with lots of space and a hand near the stop button: tap a point a few feet away. The robot should drive there, and touching a stick should stop it immediately.
