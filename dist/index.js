@@ -146,6 +146,83 @@ const setCornerCall = callable("set_corner");
 // Start corners, same order as DeckLink.Config.blueStarts/redStarts on the robot.
 const CORNERS = [[0, 0], [144, 0], [0, 144], [144, 144]];
 const ALLIANCE_COLORS = { RED: "#d32f2f", BLUE: "#1e63d6" };
+
+// Route preview: the same planner as the robot (deck/FieldPlanner.java) with the same defaults
+// as DeckLink.Config (obstacles, robotRadius, obstacleClearance, wallMargin). If those change on
+// the robot, change them here too, or the map just shows a slightly different line.
+const PLAN = { obstacles: [[46.5, 46.5, 97.5, 97.5]], robotRadius: 12.7, clearance: 2, min: 9, max: 135 };
+function planInside(x, y) {
+    const g = PLAN.robotRadius;
+    return PLAN.obstacles.some((o) => x > o[0] - g && x < o[2] + g && y > o[1] - g && y < o[3] + g);
+}
+function segmentHitsBox(ax, ay, bx, by, minX, minY, maxX, maxY) {
+    const dx = bx - ax, dy = by - ay;
+    let t0 = 0, t1 = 1;
+    const p = [-dx, dx, -dy, dy], q = [ax - minX, maxX - ax, ay - minY, maxY - ay];
+    for (let i = 0; i < 4; i++) {
+        if (p[i] === 0) {
+            if (q[i] <= 0) return false;
+        } else {
+            const t = q[i] / p[i];
+            if (p[i] < 0) { if (t > t1) return false; if (t > t0) t0 = t; }
+            else { if (t < t0) return false; if (t < t1) t1 = t; }
+        }
+    }
+    return t1 - t0 > 1e-6;
+}
+function planBlocked(a, b) {
+    const g = PLAN.robotRadius - 0.01;
+    return PLAN.obstacles.some((o) => segmentHitsBox(a[0], a[1], b[0], b[1], o[0] - g, o[1] - g, o[2] + g, o[3] + g));
+}
+function planPushOut(x, y) {
+    const pad = PLAN.robotRadius + PLAN.clearance;
+    for (let pass = 0; pass < 4 && planInside(x, y); pass++) {
+        for (const o of PLAN.obstacles) {
+            const minX = o[0] - pad, minY = o[1] - pad, maxX = o[2] + pad, maxY = o[3] + pad;
+            if (!(x > minX && x < maxX && y > minY && y < maxY)) continue;
+            let best = null;
+            for (const p of [[minX, y], [maxX, y], [x, minY], [x, maxY]]) {
+                if (p[0] < PLAN.min || p[0] > PLAN.max || p[1] < PLAN.min || p[1] > PLAN.max) continue;
+                if (!best || Math.hypot(p[0] - x, p[1] - y) < Math.hypot(best[0] - x, best[1] - y)) best = p;
+            }
+            if (best) [x, y] = best;
+        }
+    }
+    return [x, y];
+}
+// [[x, y], ...] from the start to the (maybe moved) goal, around the obstacles.
+function planRoute(sx, sy, tx, ty) {
+    const clampW = (v) => Math.max(PLAN.min, Math.min(PLAN.max, v));
+    const route = [[sx, sy]];
+    const goal = planPushOut(clampW(tx), clampW(ty));
+    let from = [sx, sy];
+    if (planInside(sx, sy)) { from = planPushOut(sx, sy); route.push(from); }
+    const nodes = [from, goal];
+    const pad = PLAN.robotRadius + PLAN.clearance;
+    for (const o of PLAN.obstacles) {
+        for (const c of [[o[0] - pad, o[1] - pad], [o[2] + pad, o[1] - pad], [o[0] - pad, o[3] + pad], [o[2] + pad, o[3] + pad]]) {
+            if (c[0] < PLAN.min || c[0] > PLAN.max || c[1] < PLAN.min || c[1] > PLAN.max || planInside(c[0], c[1])) continue;
+            nodes.push(c);
+        }
+    }
+    const n = nodes.length, dist = Array(n).fill(Infinity), prev = Array(n).fill(-1), done = Array(n).fill(false);
+    dist[0] = 0;
+    for (let iter = 0; iter < n; iter++) {
+        let u = -1;
+        for (let i = 0; i < n; i++) if (!done[i] && (u < 0 || dist[i] < dist[u])) u = i;
+        if (u < 0 || dist[u] === Infinity || u === 1) break;
+        done[u] = true;
+        for (let v = 0; v < n; v++) {
+            if (done[v] || v === u || planBlocked(nodes[u], nodes[v])) continue;
+            const d = dist[u] + Math.hypot(nodes[v][0] - nodes[u][0], nodes[v][1] - nodes[u][1]);
+            if (d < dist[v]) { dist[v] = d; prev[v] = u; }
+        }
+    }
+    if (prev[1] < 0) { route.push(goal); return route; }
+    const mid = [];
+    for (let v = 1; v !== 0; v = prev[v]) mid.unshift(nodes[v]);
+    return route.concat(mid);
+}
 const clearTargetCall = callable("clear_target");
 const MAP_ROT_KEY = "ftc-deck-controller.mapRotation";
 const FIELD = 144;
@@ -231,6 +308,7 @@ function FieldMap() {
     const pose = robot && robot.pose;
     const state = robot && robot.state;
     const color = STATE_COLORS[state] || "#4aa3ff";
+    const setup = connected && state === "SETUP";
     const target = drag || (robot && robot.target);
 
     // field drawing
@@ -252,7 +330,10 @@ function FieldMap() {
         const [tu, tv] = fieldToSvg(target.x, target.y, rot);
         if (pose) {
             const [pu, pv] = fieldToSvg(pose.x, pose.y, rot);
-            parts.push(h("line", { key: "path", x1: pu, y1: pv, x2: tu, y2: tv, stroke: "#ffb020", strokeWidth: 0.8, strokeDasharray: "3 2" }));
+            // the route the robot takes (around the center structure), not a straight line
+            const pts = setup ? [[pose.x, pose.y], [target.x, target.y]] : planRoute(pose.x, pose.y, target.x, target.y);
+            parts.push(h("polyline", { key: "path", points: pts.map(([x, y]) => fieldToSvg(x, y, rot).join(",")).join(" "),
+                fill: "none", stroke: "#ffb020", strokeWidth: 0.8, strokeDasharray: "3 2", strokeLinejoin: "round" }));
         }
         parts.push(h("circle", { key: "tgt", cx: tu, cy: tv, r: 4, fill: "none", stroke: "#ffb020", strokeWidth: 1.2 }));
         parts.push(h("circle", { key: "tgtdot", cx: tu, cy: tv, r: 1, fill: "#ffb020" }));
@@ -261,7 +342,6 @@ function FieldMap() {
             parts.push(h("line", { key: "tgth", x1: tu, y1: tv, x2: tu + 9 * Math.cos(a), y2: tv - 9 * Math.sin(a), stroke: "#ffb020", strokeWidth: 1.5 }));
         }
     }
-    const setup = connected && state === "SETUP";
     if (connected && robot.robot_target && !drag && !setup) {
         const [ru, rv] = fieldToSvg(robot.robot_target.x, robot.robot_target.y, rot);
         parts.push(h("circle", { key: "rtgt", cx: ru, cy: rv, r: 6, fill: "none", stroke: "#3ddc84", strokeWidth: 0.6, strokeDasharray: "2 1.5" }));
