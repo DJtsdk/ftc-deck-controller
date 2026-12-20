@@ -22,7 +22,9 @@ It's a separate copy of [Deck as Controller](https://github.com/jmedina21/deck-a
 
 1. Turn **off** "Use as controller" in the normal Deck as Controller plugin, if it's on. Only one plugin can hold the Deck's controls, and FTC Deck Controller tells you if the other one is on.
 2. In FTC Deck Controller, turn on **Use as controller** and plug the Deck into the **Driver Hub** with a USB-C cable.
-3. The screen goes black while connected (option **Screen off while connected**). Tap it to show the map.
+3. The Deck won't go to sleep while **Use as controller** is on (option **Keep the Deck awake**).
+4. The screen goes black while connected (option **Screen off while connected**). Tap it to show the map.
+   - **While the robot is in INIT** the map says **SET START**: tap where the robot is sitting (drag = which way it faces). The robot puts that into Pedro, and the map shows it there.
    - **Tap** = drive there. **Drag** = drive there and face the direction you dragged.
    - **STOP** cancels. **Any stick** also cancels, and the driver takes over right away.
    - **Rotate map** turns the field to match where you stand.

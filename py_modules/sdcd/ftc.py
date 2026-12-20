@@ -20,12 +20,15 @@ FIELD_IN = 144.0
 TOUCH_W = 1920
 TOUCH_H = 943
 
-STATES = {0: "MANUAL", 1: "DRIVING", 2: "ARRIVED", 3: "CANCELLED"}
+STATES = {0: "MANUAL", 1: "DRIVING", 2: "ARRIVED", 3: "CANCELLED", 4: "SETUP"}
 STATUS_MAGIC = 0b1010
 LINK_TIMEOUT = 1.0  # s without a status frame = no robot OpMode running the link
 # A CANCELLED status this long after a tap means the driver took over: drop our target too.
 # (Shorter could be a CANCELLED left over from before the tap reached the robot.)
 CANCEL_GRACE = 0.6
+# In SETUP (robot in INIT), a tap sets the robot's start position. Once the robot reports a
+# start within this many inches of the tap, it has it: lift the finger.
+SETUP_ACK_IN = 1.5
 
 
 @dataclass
@@ -125,6 +128,10 @@ class RobotLink:
                 if (frame.state == "CANCELLED" and self._target is not None
                         and self.last_status_time - self._target_time > CANCEL_GRACE):
                     self._target = None
+                if (frame.state == "SETUP" and self._target is not None and frame.target_x is not None
+                        and math.hypot(frame.target_x - self._target[0],
+                                       frame.target_y - self._target[1]) < SETUP_ACK_IN):
+                    self._target = None
             elif isinstance(frame, RobotPose) and self._connected():
                 self.pose = frame
                 self.frames += 1
@@ -200,4 +207,12 @@ if __name__ == "__main__":
     assert f1 == field_to_touch(72, 72) and f2 is not None
     link.clear_target()
     assert link.touch_fingers()[:2] == (None, None)
+
+    # SETUP: the tap stays down until the robot reports that start position back
+    link.set_target(30, 40)
+    link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, 0x80 | (4 << 4) | STATUS_MAGIC, 0, 0, 0, 0]))
+    assert link.touch_fingers()[0] is not None
+    link.on_output_report(bytes([0x05, 0x02, 4, 0, 0, 0, 0x80 | (4 << 4) | STATUS_MAGIC,
+                                 round(30 / FIELD_IN * 255), round(40 / FIELD_IN * 255), 0, 0]))
+    assert link.touch_fingers()[0] is None and link.snapshot()["state"] == "SETUP"
     print("ok")

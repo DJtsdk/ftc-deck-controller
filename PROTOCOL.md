@@ -26,7 +26,7 @@ Every light bar color (R, G, B, each 0–255) is **one complete frame**. A frame
 ### STATUS frame (R bit 7 = 1)
 | Byte | Bits | Meaning |
 |---|---|---|
-| R | `1sss1010` | `sss` = state: 0 MANUAL, 1 DRIVING, 2 ARRIVED, 3 CANCELLED. The low 4 bits are always `1010` |
+| R | `1sss1010` | `sss` = state: 0 MANUAL, 1 DRIVING, 2 ARRIVED, 3 CANCELLED, 4 SETUP (robot in INIT; G/B = the start position it took). The low 4 bits are always `1010` |
 | G, B | 0–255 | the current target's x, y (same scale as POSE). 0, 0 = no target |
 
 **Only trust POSE frames when a STATUS frame arrived in the last second.** When no OpMode is running the link, the Driver Station sets its own light bar colors, and those would decode as junk poses.
