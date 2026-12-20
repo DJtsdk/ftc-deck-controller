@@ -150,9 +150,19 @@ const ALLIANCE_COLORS = { RED: "#d32f2f", BLUE: "#1e63d6" };
 // Route preview: the same planner as the robot (deck/FieldPlanner.java) with the same defaults
 // as DeckLink.Config (obstacles, robotRadius, obstacleClearance, wallMargin). If those change on
 // the robot, change them here too, or the map just shows a slightly different line.
-const PLAN = { obstacles: [[46.5, 46.5, 97.5, 97.5]], robotRadius: 12.7, clearance: 2, min: 9, max: 135 };
-function planInside(x, y) {
-    const g = PLAN.robotRadius;
+const PLAN = {
+    obstacles: [
+        [46.5, 52, 49, 92],        // HIVE frame base, left
+        [95, 52, 97.5, 92],        // HIVE frame base, right
+        [44.5, 138, 51.5, 144],    // FLOWER, top wall
+        [92.5, 0, 99.5, 6],        // FLOWER, bottom wall
+        [0, 44.5, 6, 51.5],        // FLOWER, left wall
+        [138, 92.5, 144, 99.5],    // FLOWER, right wall
+    ],
+    robotRadius: 12.7, clearance: 3, maxFillet: 18, min: 9, max: 135,
+};
+function planInside(x, y, shrink = 0) {
+    const g = PLAN.robotRadius - shrink;
     return PLAN.obstacles.some((o) => x > o[0] - g && x < o[2] + g && y > o[1] - g && y < o[3] + g);
 }
 function segmentHitsBox(ax, ay, bx, by, minX, minY, maxX, maxY) {
@@ -189,6 +199,40 @@ function planPushOut(x, y) {
         }
     }
     return [x, y];
+}
+// Rounded corners, same as FieldPlanner.smooth: pieces [a, b] (line) or [e, c, x] (curve).
+function planAlong(from, to, d) {
+    const len = Math.hypot(to[0] - from[0], to[1] - from[1]);
+    if (len < 1e-9) return from.slice();
+    return [from[0] + (to[0] - from[0]) / len * d, from[1] + (to[1] - from[1]) / len * d];
+}
+function planCurveClear(e, c, x) {
+    for (let k = 0; k <= 24; k++) {
+        const t = k / 24, u = 1 - t;
+        if (planInside(u * u * e[0] + 2 * u * t * c[0] + t * t * x[0], u * u * e[1] + 2 * u * t * c[1] + t * t * x[1], 0.01)) return false;
+    }
+    return true;
+}
+function planSmooth(route) {
+    const n = route.length, fillet = Array(n).fill(0), pieces = [];
+    for (let i = 1; i < n - 1; i++) {
+        const a = route[i - 1], c = route[i], b = route[i + 1];
+        let d = Math.min(PLAN.maxFillet, Math.min(Math.hypot(c[0] - a[0], c[1] - a[1]), Math.hypot(b[0] - c[0], b[1] - c[1])) / 2);
+        while (d > 0.5 && !planCurveClear(planAlong(c, a, d), c, planAlong(c, b, d))) d *= 0.7;
+        fillet[i] = d > 0.5 ? d : 0;
+    }
+    const addLine = (a, b) => { if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-6) pieces.push([a, b]); };
+    let cur = route[0];
+    for (let i = 1; i < n; i++) {
+        const c = route[i];
+        if (i === n - 1 || fillet[i] === 0) { addLine(cur, c); cur = c; continue; }
+        const e = planAlong(c, route[i - 1], fillet[i]), x = planAlong(c, route[i + 1], fillet[i]);
+        addLine(cur, e);
+        pieces.push([e, c, x]);
+        cur = x;
+    }
+    if (!pieces.length) pieces.push([route[0], route[n - 1]]);
+    return pieces;
 }
 // [[x, y], ...] from the start to the (maybe moved) goal, around the obstacles.
 function planRoute(sx, sy, tx, ty) {
@@ -331,9 +375,10 @@ function FieldMap() {
         if (pose) {
             const [pu, pv] = fieldToSvg(pose.x, pose.y, rot);
             // the route the robot takes (around the center structure), not a straight line
-            const pts = setup ? [[pose.x, pose.y], [target.x, target.y]] : planRoute(pose.x, pose.y, target.x, target.y);
-            parts.push(h("polyline", { key: "path", points: pts.map(([x, y]) => fieldToSvg(x, y, rot).join(",")).join(" "),
-                fill: "none", stroke: "#ffb020", strokeWidth: 0.8, strokeDasharray: "3 2", strokeLinejoin: "round" }));
+            const pieces = setup ? [[[pose.x, pose.y], [target.x, target.y]]] : planSmooth(planRoute(pose.x, pose.y, target.x, target.y));
+            const sv = (p) => fieldToSvg(p[0], p[1], rot).join(" ");
+            const d = "M " + sv(pieces[0][0]) + " " + pieces.map((pc) => pc.length === 2 ? "L " + sv(pc[1]) : "Q " + sv(pc[1]) + " " + sv(pc[2])).join(" ");
+            parts.push(h("path", { key: "path", d, fill: "none", stroke: "#ffb020", strokeWidth: 0.8, strokeDasharray: "3 2", strokeLinejoin: "round" }));
         }
         parts.push(h("circle", { key: "tgt", cx: tu, cy: tv, r: 4, fill: "none", stroke: "#ffb020", strokeWidth: 1.2 }));
         parts.push(h("circle", { key: "tgtdot", cx: tu, cy: tv, r: 1, fill: "#ffb020" }));
