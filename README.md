@@ -43,6 +43,10 @@ Changes from Deck as Controller:
 - `dist/index.js`: the field map (`FieldMap`) and the Updates section.
 - Its own name, folder, settings, USB gadget and overlays. Its cleanup never touches Bluetooth, so it can't end the original plugin's Bluetooth session.
 
+## Field picture
+
+The map shows the 2026-27 **BIOBUZZ** field. The picture comes from the [Pedro Pathing Visualizer](https://github.com/Pedro-Pathing/Visualizer) (Apache-2.0 license) and is embedded in `dist/index.js` as `FIELD_IMAGE`. It isn't affiliated with or endorsed by FIRST.
+
 ## Releasing a new version
 
 ```
