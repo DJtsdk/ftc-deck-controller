@@ -1,6 +1,6 @@
 {
     "name": "ftc-deck-controller",
-    "version": "0.9.0",
+    "version": "1.0.0",
     "description": "Use your Steam Deck as a wireless Bluetooth controller.",
     "type": "module",
     "scripts": {
