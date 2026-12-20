@@ -177,7 +177,11 @@ def create_gadget(profile: Profile, mac: bytes = b""):
     _write(hid / "protocol", 0)
     _write(hid / "subclass", 0)
     _write(hid / "report_length", REPORT_LENGTH)
-    _write(hid / "interval", INTERVAL)
+    # "interval" only exists on Linux 6.12+ (the LCD Deck's 6.11 kernel doesn't have it; writing a
+    # missing configfs attribute fails with "Permission denied"). Without it f_hid already polls
+    # every 1 ms at high speed, the same as INTERVAL.
+    if (hid / "interval").exists():
+        _write(hid / "interval", INTERVAL)
     _write(hid / "report_desc", profile.usb_descriptor)
     (config / "hid.usb0").symlink_to(hid)
     _write(GADGET / "UDC", udc_name())
