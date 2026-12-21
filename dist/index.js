@@ -294,6 +294,11 @@ function planRoute(sx, sy, tx, ty, firstVia = -1) {
 // (SETTLE frame), and the model learns from it. It also keeps an average of how far past (or
 // short of) the spot the robot ends up and how long it settles: a tuning hint for Pedro.
 // Saved in the Deck's localStorage.
+// TURNED OFF until a ref says it's allowed (a Deck that picks routes might count as a
+// "computer"). The code stays here; set this to true to bring the route AI back. While it's
+// false the Deck never picks a route, never sends the L3+R3 route buttons, doesn't learn, and
+// doesn't show the AI panel: taps just drive the robot's own shortest route.
+const ROUTE_AI_AVAILABLE = false;
 const AI_KEY = "ftc-deck-controller.routeModel";
 const AI_SETTINGS_KEY = "ftc-deck-controller.routeAi";
 const AI_LAMBDA = 0.995;
@@ -340,6 +345,7 @@ function aiLearnEnd(m, miss, settle, failed) {
 }
 const AI = { model: aiLoad(), active: null, last: null, listeners: new Set() };
 function aiSettings() {
+    if (!ROUTE_AI_AVAILABLE) return { enabled: false, practice: false };
     try { return { enabled: true, practice: false, ...JSON.parse(localStorage.getItem(AI_SETTINGS_KEY) || "{}") }; }
     catch { return { enabled: true, practice: false }; }
 }
@@ -418,6 +424,7 @@ function aiChoose(pose, tx, ty, headingDeg, explore) {
 }
 // Every robot update (even with the map hidden): learn when a drive we picked finishes.
 function aiOnRobot(robot) {
+    if (!ROUTE_AI_AVAILABLE) return;
     const a = AI.active;
     if (!a || a.done || !robot || !robot.connected) return;
     if (robot.state === "DRIVING") a.sawDriving = true;
@@ -697,7 +704,7 @@ function FieldMap() {
             h("div", { style: { fontSize: 15, color: setup ? "#d9b8ff" : "#8b929c", margin: "10px 0 6px" } }, setup
                 ? "Robot is in INIT. Pick alliance + corner, or tap the map where the robot is (drag = facing)."
                 : "Tap = drive there. Drag = drive there and face that way. Any stick = driver takes over."),
-            !setup && aiPanel(),
+            !setup && ROUTE_AI_AVAILABLE && aiPanel(),
             setup ? setupPanel() : panelButton("STOP", () => clearTargetCall(), "#c62828"),
             setup ? smallButton(`Rotate map (${rot}°)`, rotate) : panelButton(`Rotate map (${rot}°)`, rotate),
             setup ? smallButton("Screen off", () => toggleScreen$1()) : panelButton("Screen off", () => toggleScreen$1())));
