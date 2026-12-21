@@ -83,7 +83,7 @@ The robot also rumbles the controller (`ackRumbleMs`, 250 ms) each time it takes
 ## Route AI (Deck picks the route, robot reports the time)
 
 The Deck plugin runs a small learning model (`aiChoose` / `aiLearn` in `dist/index.js`) that predicts how long a route takes on this robot:
-`time = w0 + w1 * length + w2 * turning + w3 * heading change` (online least squares, saved on the Deck).
+`time = w0 + w1 * length + w2 * sqrt(length) + w3 * turning + w4 * heading change` (online least squares, saved on the Deck). `time` is until the robot has **settled on the spot** (path time + settle time), and the sqrt term covers short drives that never reach full speed.
 For each tap it compares the shortest route with every route that turns first at a different corner, and picks the fastest.
 
 **Deck → robot: route choice as buttons.** With the tap, the Deck holds **L3 + R3** (= "data") for up to 0.6 s, or until the robot reports DRIVING to it. It also sends `v` (0..23) = the graph node of the route's first turn point (0 = shortest route):
@@ -97,4 +97,14 @@ For each tap it compares the shortest route with every route that turns first at
 | G | 0..255 | The first turn point the robot used (0 = shortest) |
 | B | 0..255 | Last Deck drive time in 0.05 s (0 = still driving) |
 
-The Deck learns from a drive once it has seen DRIVING, then ARRIVED with a time and the same first turn point. Cancelled drives are ignored.
+**Robot → Deck: SETTLE frame**, takes turns with the RESULT frame:
+
+| Channel | Bits | Meaning |
+|---|---|---|
+| R | `10000101` | Magic: bit 7 set, low 4 bits `0101` |
+| G | 0..255 | Time from the path's end until the robot stays within `settleTolIn` (1 in) and `settleTolDeg` (3°) of the target for `settleDwell` (0.15 s), in 0.05 s. 0 = still settling / none, 255 = didn't settle within `settleTimeout` (3 s) |
+| B | 0..255 | Where the robot was along the drive direction when the path ended: `128 + 4 × inches` (above 128 = past the spot, below = short of it). 0 = none |
+
+The Deck learns from a drive once it has seen DRIVING, then ARRIVED with a time and the same first turn point, and then a SETTLE frame. It learns `path time + settle time`. A drive that doesn't settle isn't learned as a time, but it is counted. Cancelled drives are ignored. The Deck drops its last RESULT/SETTLE values whenever the robot reports DRIVING, because the robot clears them when a drive starts.
+
+The Deck also keeps running averages of the SETTLE numbers and shows them under the AI ("path ends 1.6 in past the spot (overshoots), settles in 0.4 s"). Use them as a tuning hint for Pedro: a big overshoot or a long settle means the end of the path needs tuning. **Reset AI** (tap twice) clears the model and these averages.

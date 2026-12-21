@@ -280,29 +280,63 @@ function planRoute(sx, sy, tx, ty, firstVia = -1) {
 
 // ---- Route AI: learns how long routes take on YOUR robot and picks the fastest ----------------
 // A small online linear model, trained on the Deck from every finished Deck drive:
-//   time = w0 + w1 * length (in) + w2 * turning (rad, total of the route's corners)
-//            + w3 * heading change (rad)
+//   time = w0 + w1 * length (in) + w2 * sqrt(length) + w3 * turning (rad, total of the
+//            route's corners) + w4 * heading change (rad)
+// "time" is until the robot is SETTLED on the spot (path time + settle time, both measured by
+// the robot), not just until the path ends. sqrt(length) is there because short drives never
+// reach full speed (speeding up and slowing down takes most of a short drive).
 // Recursive least squares (forgetting 0.995, so it keeps up as the robot changes). It starts
 // from a sensible guess, so it already picks reasonable routes before it has any data.
 // For each tap it compares the shortest route with every route that turns first at a different
 // corner (the robot can only be told the first turn point), and sends the fastest one's turn
 // point with the tap as buttons. The robot times the drive and sends the time back
-// (RESULT frame), and the model learns from it. Saved in the Deck's localStorage.
+// (RESULT frame) and then how long it took to settle and where it was when the path ended
+// (SETTLE frame), and the model learns from it. It also keeps an average of how far past (or
+// short of) the spot the robot ends up and how long it settles: a tuning hint for Pedro.
+// Saved in the Deck's localStorage.
 const AI_KEY = "ftc-deck-controller.routeModel";
 const AI_SETTINGS_KEY = "ftc-deck-controller.routeAi";
 const AI_LAMBDA = 0.995;
 const AI_MAX_RATIO = 1.5;    // only consider routes up to 1.5x the shortest
 const AI_MAX_VIA = 23;       // what the buttons can carry
 const AI_EXPLORE = 0.25;     // practice mode: how often it tries a close runner-up
+const AI_N = 5;              // model inputs: [1, length, sqrt(length), turning, heading change]
+const AI_END_RATE = 0.15;    // how fast the overshoot / settle averages follow new drives
+function aiEndNew() { return { n: 0, miss: 0, settle: 0, failed: 0 }; }
 function aiNew() {
-    return { w: [0.5, 1 / 45, 0.15, 0.2], P: [[0.25, 0, 0, 0], [0, 1e-4, 0, 0], [0, 0, 0.05, 0], [0, 0, 0, 0.05]], n: 0 };
+    const diag = [0.25, 1e-4, 0.01, 0.05, 0.05];
+    return {
+        w: [0.7, 1 / 50, 0.1, 0.15, 0.2],
+        P: diag.map((d, i) => diag.map((_, j) => (i === j ? d : 0))),
+        n: 0,
+        end: aiEndNew(),
+    };
 }
 function aiLoad() {
     try {
         const m = JSON.parse(localStorage.getItem(AI_KEY) || "null");
-        if (m && m.w && m.w.length === 4 && m.P && m.P.length === 4) return m;
+        if (m && m.w && m.w.length === AI_N && m.P && m.P.length === AI_N) {
+            if (!m.end) m.end = aiEndNew();
+            return m;
+        }
     } catch { }
-    return aiNew();
+    return aiNew();   // nothing saved yet, or an older model (different inputs): start over
+}
+function aiReset() {
+    AI.model = aiNew();
+    AI.active = null;
+    AI.last = null;
+    localStorage.removeItem(AI_KEY);
+    AI.listeners.forEach((f) => f());
+}
+// Where the robot ends up: running averages (the first few drives count equally).
+function aiLearnEnd(m, miss, settle, failed) {
+    const e = m.end;
+    e.n += 1;
+    const k = Math.max(AI_END_RATE, 1 / e.n);
+    if (miss != null) e.miss += k * (miss - e.miss);
+    e.failed += k * ((failed ? 1 : 0) - e.failed);
+    if (settle != null) e.settle += k * (settle - e.settle);
 }
 const AI = { model: aiLoad(), active: null, last: null, listeners: new Set() };
 function aiSettings() {
@@ -338,7 +372,7 @@ function aiPieceLength(pc) {
     return len;
 }
 function aiWrap(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a <= -Math.PI) a += 2 * Math.PI; return a; }
-// [1, length, turning, heading change] for a route
+// [1, length, sqrt(length), turning, heading change] for a route
 function aiFeatures(route, pieces, headingChangeRad) {
     const L = pieces.reduce((t, pc) => t + aiPieceLength(pc), 0);
     let T = 0;
@@ -347,7 +381,7 @@ function aiFeatures(route, pieces, headingChangeRad) {
         const b = Math.atan2(route[i + 1][1] - route[i][1], route[i + 1][0] - route[i][0]);
         T += Math.abs(aiWrap(b - a));
     }
-    return [1, L, T, Math.abs(headingChangeRad)];
+    return [1, L, Math.sqrt(L), T, Math.abs(headingChangeRad)];
 }
 // The AI's pick for a drive from pose to (tx, ty[, headingDeg]):
 // {via, route, pieces, features, predicted, options}
@@ -389,14 +423,25 @@ function aiOnRobot(robot) {
     if (robot.state === "DRIVING") a.sawDriving = true;
     if (!a.sawDriving) return;
     if (robot.state === "CANCELLED" || robot.state === "MANUAL") { a.done = true; return; }
+    if (robot.state !== "ARRIVED") return;
+    // 1) the path ended: the robot's drive time (RESULT frame)
     const r = robot.result;
-    if (robot.state === "ARRIVED" && r && r.seconds && r.via === a.via) {
-        a.done = true;
-        const learned = aiLearn(AI.model, a.features, r.seconds);
-        if (learned) localStorage.setItem(AI_KEY, JSON.stringify(AI.model));
-        AI.last = { predicted: a.predicted, actual: r.seconds, learned };
+    if (a.driveSeconds == null) {
+        if (!(r && r.seconds && r.via === a.via)) return;
+        a.driveSeconds = r.seconds;
         AI.listeners.forEach((f) => f());
     }
+    // 2) settled on the spot, or gave up (SETTLE frame). Only frames sent after this drive
+    // started get here (the robot clears them when it starts, before it reports DRIVING).
+    const st = robot.settle;
+    if (!st || !(st.seconds || st.failed)) return;
+    a.done = true;
+    aiLearnEnd(AI.model, st.miss, st.seconds, st.failed);
+    const actual = st.failed ? null : a.driveSeconds + st.seconds;
+    const learned = actual != null && aiLearn(AI.model, a.features, actual);
+    localStorage.setItem(AI_KEY, JSON.stringify(AI.model));
+    AI.last = { predicted: a.predicted, actual, drive: a.driveSeconds, settle: st.seconds, miss: st.miss, failed: st.failed, learned };
+    AI.listeners.forEach((f) => f());
 }
 const clearTargetCall = callable("clear_target");
 const MAP_ROT_KEY = "ftc-deck-controller.mapRotation";
@@ -430,6 +475,7 @@ function FieldMap() {
     const [drag, setDrag] = SP_REACT.useState(null); // {x, y, heading|null} in field units
     const svgRef = SP_REACT.useRef(null);
     const [, setAiTick] = SP_REACT.useState(0);
+    const [resetArm, setResetArm] = SP_REACT.useState(0);   // "Reset AI" needs a second tap
     SP_REACT.useEffect(() => {
         const f = () => setAiTick((t) => t + 1);
         AI.listeners.add(f);
@@ -606,13 +652,30 @@ function FieldMap() {
             flex: 1, margin: "0 4px", fontSize: 15, padding: "10px 6px", background: on ? "#2e7d32" : "#3d4450",
         });
         let status = `learned from ${m.n} drive${m.n === 1 ? "" : "s"}`;
-        if (a && !a.done) status = `picked 1 of ${a.options} routes, ~${a.predicted.toFixed(1)} s \u00b7 ` + status;
-        else if (last) status = `last ${last.actual.toFixed(1)} s (guessed ${last.predicted.toFixed(1)}) \u00b7 ` + status;
+        if (a && !a.done && a.driveSeconds != null) status = `path done in ${a.driveSeconds.toFixed(1)} s, settling\u2026 \u00b7 ` + status;
+        else if (a && !a.done) status = `picked 1 of ${a.options} routes, ~${a.predicted.toFixed(1)} s \u00b7 ` + status;
+        else if (last && last.failed) status = `last drive didn't settle on the spot \u00b7 ` + status;
+        else if (last && last.actual != null) status = `last ${last.actual.toFixed(1)} s (guessed ${last.predicted.toFixed(1)}) \u00b7 ` + status;
+        // Where the robot ends up, on average: a hint for tuning Pedro.
+        const e = m.end;
+        let ends = null;
+        if (e && e.n >= 3) {
+            const miss = Math.abs(e.miss) < 0.5 ? "right on the spot"
+                : `${Math.abs(e.miss).toFixed(1)} in ${e.miss > 0 ? "past the spot (overshoots)" : "short of the spot"}`;
+            ends = `path ends ${miss}, settles in ${e.settle.toFixed(1)} s`;
+            if (e.failed > 0.2) ends += ` \u00b7 ${Math.round(e.failed * 100)}% don't settle`;
+        }
+        const armed = resetArm && Date.now() - resetArm < 3000;
         return h("div", { style: { margin: "4px 0" } },
             line("Route AI", ai.enabled ? status : "off (shortest route)"),
+            ends && line("Robot", ends),
             h("div", { style: { display: "flex", margin: "4px -4px 0" } },
                 toggle(ai.enabled ? "AI routes: on" : "AI routes: off", ai.enabled, () => aiSetSettings({ ...ai, enabled: !ai.enabled })),
-                toggle(ai.practice ? "Practice: on" : "Practice: off", ai.practice && ai.enabled, () => aiSetSettings({ ...ai, practice: !ai.practice }))));
+                toggle(ai.practice ? "Practice: on" : "Practice: off", ai.practice && ai.enabled, () => aiSetSettings({ ...ai, practice: !ai.practice })),
+                smallButton(armed ? "Tap again to reset" : "Reset AI", () => {
+                    if (armed) { aiReset(); setResetArm(0); }
+                    else setResetArm(Date.now());
+                }, { flex: 1, margin: "0 4px", fontSize: 15, padding: "10px 6px", background: armed ? "#c62828" : "#3d4450" })));
     };
 
     const line = (label, value) => h("div", { style: { fontSize: 18, margin: "4px 0", color: "#c7ccd4" } },

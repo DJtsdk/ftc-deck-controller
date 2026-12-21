@@ -40,6 +40,10 @@ CMD_TIMEOUT = 1.5
 # RESULT frame: R = 1xxx0011, G = route's first turn point the robot used (0 = shortest),
 # B = last Deck drive time in 0.05 s (0 = still driving).
 RESULT_MAGIC = 0b0011
+# SETTLE frame: R = 1xxx0101, G = time to settle on the spot after the path ended in 0.05 s
+# (0 = settling / none, 255 = didn't settle), B = 128 + 4 * inches past the spot when the path
+# ended (below 128 = short of it, 0 = none).
+SETTLE_MAGIC = 0b0101
 # Route choice: sent with a tap as buttons. L3 + R3 = "data", then v = hat + 6 * Share +
 # 12 * Options, hat 0..5 = none, right, down-right, down, down-left, left (never up).
 # DS4 hat values for those: 8 = none, 2 = E, 3 = SE, 4 = S, 5 = SW, 6 = W.
@@ -66,6 +70,13 @@ class RobotSetup:
 class RobotResult:
     via: int                  # first turn point the robot's route used (0 = shortest)
     seconds: Optional[float]  # last Deck drive's time, None while driving
+
+
+@dataclass
+class RobotSettle:
+    seconds: Optional[float]  # time to settle after the path ended, None while settling / none
+    failed: bool              # didn't settle in time
+    miss: Optional[float]     # inches past the spot when the path ended (negative = short)
 
 
 @dataclass
@@ -100,6 +111,8 @@ def decode_frame(r: int, g: int, b: int):
         return RobotPose(inches(g), inches(b), (r & 0x7F) / 128.0 * 360.0)
     if r & 0x0F == RESULT_MAGIC:
         return RobotResult(g, b / 20.0 if b else None)
+    if r & 0x0F == SETTLE_MAGIC:
+        return RobotSettle(g / 20.0 if 0 < g < 255 else None, g == 255, (b - 128) / 4.0 if b else None)
     if r & 0x0F == SETUP_MAGIC:
         return RobotSetup(ALLIANCES.get(g), b - 1 if 1 <= b <= 4 else None)
     if r & 0x0F != STATUS_MAGIC:
@@ -161,6 +174,7 @@ class RobotLink:
         self.frames = 0
         self.setup: Optional[RobotSetup] = None
         self.result: Optional[RobotResult] = None
+        self.settle: Optional[RobotSettle] = None
         self._via: Optional[int] = None  # route choice sent with the current tap
         self._command: Optional[Tuple[int, float]] = None  # (button, time sent)
 
@@ -173,6 +187,10 @@ class RobotLink:
             if isinstance(frame, RobotStatus):
                 self.status = frame
                 self.last_status_time = time.monotonic()
+                if frame.state == "DRIVING":
+                    # The robot clears these when a drive starts: drop any from the last drive.
+                    self.result = None
+                    self.settle = None
                 self.frames += 1
                 if (frame.state == "CANCELLED" and self._target is not None
                         and self.last_status_time - self._target_time > CANCEL_GRACE):
@@ -183,6 +201,8 @@ class RobotLink:
                     self._target = None
             elif isinstance(frame, RobotResult):
                 self.result = frame
+            elif isinstance(frame, RobotSettle):
+                self.settle = frame
             elif isinstance(frame, RobotSetup):
                 self.setup = frame
                 if self._command is not None and self._command_done(frame):
@@ -284,6 +304,8 @@ class RobotLink:
                 "pending": self._command[0] if self._command else None,
                 "result": None if not (connected and self.result) else
                 {"via": self.result.via, "seconds": self.result.seconds},
+                "settle": None if not (connected and self.settle) else
+                {"seconds": self.settle.seconds, "failed": self.settle.failed, "miss": self.settle.miss},
                 "target": None if self._target is None else
                 {"x": self._target[0], "y": self._target[1], "heading": self._target[2]},
             }
@@ -356,4 +378,15 @@ if __name__ == "__main__":
     r = decode_frame(0x80 | RESULT_MAGIC, 7, 47)
     assert isinstance(r, RobotResult) and r.via == 7 and abs(r.seconds - 2.35) < 1e-9, r
     assert decode_frame(0x80 | RESULT_MAGIC, 0, 0).seconds is None
+    # SETTLE, encoded like DeckLink.encodeSettle
+    st = decode_frame(0x80 | SETTLE_MAGIC, 9, 128 + 7)
+    assert isinstance(st, RobotSettle) and abs(st.seconds - 0.45) < 1e-9 and not st.failed and st.miss == 1.75, st
+    st = decode_frame(0x80 | SETTLE_MAGIC, 255, 128 - 10)
+    assert st.seconds is None and st.failed and st.miss == -2.5, st
+    st = decode_frame(0x80 | SETTLE_MAGIC, 0, 0)
+    assert st.seconds is None and not st.failed and st.miss is None, st
+    link.on_output_report(bytes([0x05, 0x02, 0x04, 0, 0, 0, 0x80 | SETTLE_MAGIC, 9, 130]))
+    assert link.settle is not None
+    link.on_output_report(bytes([0x05, 0x02, 0x04, 0, 0, 0, 0x80 | (1 << 4) | STATUS_MAGIC, 10, 10]))
+    assert link.settle is None and link.result is None  # a new drive: old numbers dropped
     print("ok")
