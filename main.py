@@ -141,8 +141,8 @@ class Plugin:
         await self._send({"cmd": "screen"})
 
     # FTC robot link (PS4 type): the map's taps and STOP
-    async def set_target(self, x: float, y: float, heading=None):
-        await self._send({"cmd": "target", "x": x, "y": y, "heading": heading})
+    async def set_target(self, x: float, y: float, heading=None, via=None):
+        await self._send({"cmd": "target", "x": x, "y": y, "heading": heading, "via": via})
 
     async def clear_target(self):
         await self._send({"cmd": "clear_target"})

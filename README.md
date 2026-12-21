@@ -26,6 +26,7 @@ It's a separate copy of [Deck as Controller](https://github.com/jmedina21/deck-a
 4. The screen goes black while connected (option **Screen off while connected**). Tap it to show the map.
    - **While the robot is in INIT** the map says **SET START**. Pick **RED** or **BLUE**, then a **start corner**. Each button shows … until the robot confirms it (the Deck also buzzes), then ✓. Or tap where the robot is sitting (drag = which way it faces). Either way the robot puts it into Pedro, and the map shows it there.
    - **Tap** = drive there. **Drag** = drive there and face the direction you dragged.
+   - **Route AI** (on by default) picks the fastest way around the field elements and learns from every drive how long routes take on your robot. The panel shows its guess and the real time. Turn on **Practice** during practice so it sometimes tries a close runner-up and learns faster. Leave it off in matches.
    - **STOP** cancels. **Any stick** also cancels, and the driver takes over right away.
    - **Rotate map** turns the field to match where you stand.
    - **Hold ⋯ for 2 s** to quit controller mode and get the Deck back.

@@ -78,3 +78,23 @@ While the robot reports SETUP, the Deck shows alliance and start-corner buttons.
 | B | 0..4 | Start corner + 1 (0 = none) |
 
 The robot also rumbles the controller (`ackRumbleMs`, 250 ms) each time it takes a button. A corner is ignored until an alliance is picked. Start poses for each corner come from `DeckLink.Config.blueStarts` / `redStarts`.
+
+
+## Route AI (Deck picks the route, robot reports the time)
+
+The Deck plugin runs a small learning model (`aiChoose` / `aiLearn` in `dist/index.js`) that predicts how long a route takes on this robot:
+`time = w0 + w1 * length + w2 * turning + w3 * heading change` (online least squares, saved on the Deck).
+For each tap it compares the shortest route with every route that turns first at a different corner, and picks the fastest.
+
+**Deck → robot: route choice as buttons.** With the tap, the Deck holds **L3 + R3** (= "data") for up to 0.6 s, or until the robot reports DRIVING to it. It also sends `v` (0..23) = the graph node of the route's first turn point (0 = shortest route):
+`v = hat + 6 * Share + 12 * Options`, hat 0..5 = none, right, down-right, down, down-left, left. D-pad **up is never used**, so it can't trigger TeleOp's heading reset. Graph nodes are numbered the same on both sides: 0 = start, 1 = goal, then each obstacle's grown corners (`FieldPlanner.graphNodes` / `planNodes`). The robot reads `v` in `DeckLink.readRouteChoice()` and plans with `FieldPlanner.plan(..., firstVia)`.
+
+**Robot → Deck: RESULT frame**, sent in place of every other STATUS frame outside SETUP:
+
+| Channel | Bits | Meaning |
+|---|---|---|
+| R | `10000011` | Magic: bit 7 set, low 4 bits `0011` |
+| G | 0..255 | The first turn point the robot used (0 = shortest) |
+| B | 0..255 | Last Deck drive time in 0.05 s (0 = still driving) |
+
+The Deck learns from a drive once it has seen DRIVING, then ARRIVED with a time and the same first turn point. Cancelled drives are ignored.

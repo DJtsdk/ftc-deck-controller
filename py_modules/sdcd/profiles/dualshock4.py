@@ -83,6 +83,13 @@ class DualShock4Encoder(Encoder):
             struct.pack_into("<3h", r, 13, d.gx, d.gz, max(-32768, min(32767, -d.gy)))
             struct.pack_into("<3h", r, 19, d.ax // 2, d.az // 2, max(-32768, min(32767, -d.ay // 2)))
 
+        # Route AI choice, sent with a tap: L3 + R3 + hat/Share/Options (see sdcd/ftc.py).
+        route = self.robot.route_buttons() if self.robot else None
+        if route is not None:
+            hat, share, options = route
+            r[5] = (r[5] & 0xF0) | hat
+            r[6] = (r[6] & ~0x30 & 0xFF) | 0x40 | 0x80 | (0x10 if share else 0) | (0x20 if options else 0)
+
         # Touchpad: the robot link only.
         f1, f2, touch_id = self.robot.touch_fingers() if self.robot else (None, None, 0)
         r[33] = 1

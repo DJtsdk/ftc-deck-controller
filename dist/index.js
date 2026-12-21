@@ -234,13 +234,9 @@ function planSmooth(route) {
     if (!pieces.length) pieces.push([route[0], route[n - 1]]);
     return pieces;
 }
-// [[x, y], ...] from the start to the (maybe moved) goal, around the obstacles.
-function planRoute(sx, sy, tx, ty) {
-    const clampW = (v) => Math.max(PLAN.min, Math.min(PLAN.max, v));
-    const route = [[sx, sy]];
-    const goal = planPushOut(clampW(tx), clampW(ty));
-    let from = [sx, sy];
-    if (planInside(sx, sy)) { from = planPushOut(sx, sy); route.push(from); }
+// Graph nodes, same order as FieldPlanner.graphNodes on the robot: 0 = from, 1 = goal, then
+// each grown obstacle's corners that are on the field and not inside another obstacle.
+function planNodes(from, goal) {
     const nodes = [from, goal];
     const pad = PLAN.robotRadius + PLAN.clearance;
     for (const o of PLAN.obstacles) {
@@ -249,6 +245,18 @@ function planRoute(sx, sy, tx, ty) {
             nodes.push(c);
         }
     }
+    return nodes;
+}
+// [[x, y], ...] from the start to the (maybe moved) goal, around the obstacles. firstVia (a
+// node number >= 2) forces the first turn point, like FieldPlanner.plan(..., firstVia).
+function planRoute(sx, sy, tx, ty, firstVia = -1) {
+    const clampW = (v) => Math.max(PLAN.min, Math.min(PLAN.max, v));
+    const route = [[sx, sy]];
+    const goal = planPushOut(clampW(tx), clampW(ty));
+    let from = [sx, sy];
+    if (planInside(sx, sy)) { from = planPushOut(sx, sy); route.push(from); }
+    const nodes = planNodes(from, goal);
+    if (firstVia < 2 || firstVia >= nodes.length || planBlocked(from, nodes[firstVia])) firstVia = -1;
     const n = nodes.length, dist = Array(n).fill(Infinity), prev = Array(n).fill(-1), done = Array(n).fill(false);
     dist[0] = 0;
     for (let iter = 0; iter < n; iter++) {
@@ -257,7 +265,9 @@ function planRoute(sx, sy, tx, ty) {
         if (u < 0 || dist[u] === Infinity || u === 1) break;
         done[u] = true;
         for (let v = 0; v < n; v++) {
-            if (done[v] || v === u || planBlocked(nodes[u], nodes[v])) continue;
+            if (done[v] || v === u) continue;
+            if (u === 0 && firstVia >= 0 && v !== firstVia) continue;
+            if (planBlocked(nodes[u], nodes[v])) continue;
             const d = dist[u] + Math.hypot(nodes[v][0] - nodes[u][0], nodes[v][1] - nodes[u][1]);
             if (d < dist[v]) { dist[v] = d; prev[v] = u; }
         }
@@ -266,6 +276,127 @@ function planRoute(sx, sy, tx, ty) {
     const mid = [];
     for (let v = 1; v !== 0; v = prev[v]) mid.unshift(nodes[v]);
     return route.concat(mid);
+}
+
+// ---- Route AI: learns how long routes take on YOUR robot and picks the fastest ----------------
+// A small online linear model, trained on the Deck from every finished Deck drive:
+//   time = w0 + w1 * length (in) + w2 * turning (rad, total of the route's corners)
+//            + w3 * heading change (rad)
+// Recursive least squares (forgetting 0.995, so it keeps up as the robot changes). It starts
+// from a sensible guess, so it already picks reasonable routes before it has any data.
+// For each tap it compares the shortest route with every route that turns first at a different
+// corner (the robot can only be told the first turn point), and sends the fastest one's turn
+// point with the tap as buttons. The robot times the drive and sends the time back
+// (RESULT frame), and the model learns from it. Saved in the Deck's localStorage.
+const AI_KEY = "ftc-deck-controller.routeModel";
+const AI_SETTINGS_KEY = "ftc-deck-controller.routeAi";
+const AI_LAMBDA = 0.995;
+const AI_MAX_RATIO = 1.5;    // only consider routes up to 1.5x the shortest
+const AI_MAX_VIA = 23;       // what the buttons can carry
+const AI_EXPLORE = 0.25;     // practice mode: how often it tries a close runner-up
+function aiNew() {
+    return { w: [0.5, 1 / 45, 0.15, 0.2], P: [[0.25, 0, 0, 0], [0, 1e-4, 0, 0], [0, 0, 0.05, 0], [0, 0, 0, 0.05]], n: 0 };
+}
+function aiLoad() {
+    try {
+        const m = JSON.parse(localStorage.getItem(AI_KEY) || "null");
+        if (m && m.w && m.w.length === 4 && m.P && m.P.length === 4) return m;
+    } catch { }
+    return aiNew();
+}
+const AI = { model: aiLoad(), active: null, last: null, listeners: new Set() };
+function aiSettings() {
+    try { return { enabled: true, practice: false, ...JSON.parse(localStorage.getItem(AI_SETTINGS_KEY) || "{}") }; }
+    catch { return { enabled: true, practice: false }; }
+}
+function aiSetSettings(next) {
+    localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(next));
+    AI.listeners.forEach((f) => f());
+}
+function aiDot(a, b) { return a.reduce((t, v, i) => t + v * b[i], 0); }
+function aiPredict(m, f) { return Math.max(0.1, aiDot(m.w, f)); }
+function aiLearn(m, f, y) {
+    const pred = aiPredict(m, f);
+    if (!(y > 0.2) || y > 3 * pred + 3) return false;   // bumped, stuck, or a bad reading
+    const Pf = m.P.map((row) => aiDot(row, f));
+    const k = Pf.map((v) => v / (AI_LAMBDA + aiDot(f, Pf)));
+    const err = y - aiDot(m.w, f);
+    m.w = m.w.map((wi, i) => wi + k[i] * err);
+    m.P = m.P.map((row, i) => row.map((pij, j) => (pij - k[i] * Pf[j]) / AI_LAMBDA));
+    m.n += 1;
+    return true;
+}
+function aiPieceLength(pc) {
+    if (pc.length === 2) return Math.hypot(pc[1][0] - pc[0][0], pc[1][1] - pc[0][1]);
+    let len = 0, prev = pc[0];
+    for (let k = 1; k <= 16; k++) {
+        const t = k / 16, u = 1 - t;
+        const p = [u * u * pc[0][0] + 2 * u * t * pc[1][0] + t * t * pc[2][0], u * u * pc[0][1] + 2 * u * t * pc[1][1] + t * t * pc[2][1]];
+        len += Math.hypot(p[0] - prev[0], p[1] - prev[1]);
+        prev = p;
+    }
+    return len;
+}
+function aiWrap(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a <= -Math.PI) a += 2 * Math.PI; return a; }
+// [1, length, turning, heading change] for a route
+function aiFeatures(route, pieces, headingChangeRad) {
+    const L = pieces.reduce((t, pc) => t + aiPieceLength(pc), 0);
+    let T = 0;
+    for (let i = 1; i + 1 < route.length; i++) {
+        const a = Math.atan2(route[i][1] - route[i - 1][1], route[i][0] - route[i - 1][0]);
+        const b = Math.atan2(route[i + 1][1] - route[i][1], route[i + 1][0] - route[i][0]);
+        T += Math.abs(aiWrap(b - a));
+    }
+    return [1, L, T, Math.abs(headingChangeRad)];
+}
+// The AI's pick for a drive from pose to (tx, ty[, headingDeg]):
+// {via, route, pieces, features, predicted, options}
+function aiChoose(pose, tx, ty, headingDeg, explore) {
+    const m = AI.model;
+    const hc = headingDeg == null ? 0 : aiWrap(((headingDeg - pose.heading) * Math.PI) / 180);
+    const make = (via, route) => {
+        const pieces = planSmooth(route);
+        const features = aiFeatures(route, pieces, hc);
+        return { via, route, pieces, features, predicted: aiPredict(m, features), length: features[1] };
+    };
+    const shortest = make(0, planRoute(pose.x, pose.y, tx, ty));
+    const options = [shortest];
+    const seen = new Set([JSON.stringify(shortest.route.map((p) => p.map((v) => Math.round(v))))]);
+    const from = planInside(pose.x, pose.y) ? planPushOut(pose.x, pose.y) : [pose.x, pose.y];
+    const clampW = (v) => Math.max(PLAN.min, Math.min(PLAN.max, v));
+    const nodes = planNodes(from, planPushOut(clampW(tx), clampW(ty)));
+    for (let v = 2; v < Math.min(nodes.length, AI_MAX_VIA + 1); v++) {
+        if (planBlocked(from, nodes[v])) continue;
+        const route = planRoute(pose.x, pose.y, tx, ty, v);
+        const key = JSON.stringify(route.map((p) => p.map((c) => Math.round(c))));
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const opt = make(v, route);
+        if (opt.length <= shortest.length * AI_MAX_RATIO) options.push(opt);
+    }
+    options.sort((a, b) => a.predicted - b.predicted);
+    let pick = options[0];
+    if (explore && options.length > 1 && Math.random() < AI_EXPLORE) {
+        const close = options.slice(1).filter((o) => o.predicted <= pick.predicted * 1.25);
+        if (close.length) pick = close[Math.floor(Math.random() * close.length)];
+    }
+    return { ...pick, options: options.length };
+}
+// Every robot update (even with the map hidden): learn when a drive we picked finishes.
+function aiOnRobot(robot) {
+    const a = AI.active;
+    if (!a || a.done || !robot || !robot.connected) return;
+    if (robot.state === "DRIVING") a.sawDriving = true;
+    if (!a.sawDriving) return;
+    if (robot.state === "CANCELLED" || robot.state === "MANUAL") { a.done = true; return; }
+    const r = robot.result;
+    if (robot.state === "ARRIVED" && r && r.seconds && r.via === a.via) {
+        a.done = true;
+        const learned = aiLearn(AI.model, a.features, r.seconds);
+        if (learned) localStorage.setItem(AI_KEY, JSON.stringify(AI.model));
+        AI.last = { predicted: a.predicted, actual: r.seconds, learned };
+        AI.listeners.forEach((f) => f());
+    }
 }
 const clearTargetCall = callable("clear_target");
 const MAP_ROT_KEY = "ftc-deck-controller.mapRotation";
@@ -298,6 +429,12 @@ function FieldMap() {
     const [rot, setRot] = SP_REACT.useState(() => Number(localStorage.getItem(MAP_ROT_KEY) || 0) % 360);
     const [drag, setDrag] = SP_REACT.useState(null); // {x, y, heading|null} in field units
     const svgRef = SP_REACT.useRef(null);
+    const [, setAiTick] = SP_REACT.useState(0);
+    SP_REACT.useEffect(() => {
+        const f = () => setAiTick((t) => t + 1);
+        AI.listeners.add(f);
+        return () => { AI.listeners.delete(f); };
+    }, []);
 
     SP_REACT.useEffect(() => {
         getState$1().then(setPlugin);
@@ -339,7 +476,15 @@ function FieldMap() {
     const onUp = () => {
         if (!drag)
             return;
-        setTargetCall(drag.x, drag.y, drag.heading);
+        const ai = aiSettings();
+        if (ai.enabled && pose && robot && robot.connected) {
+            const pick = aiChoose(pose, drag.x, drag.y, drag.heading, ai.practice);
+            AI.active = { ...pick, x: drag.x, y: drag.y, sawDriving: false, done: false };
+            setTargetCall(drag.x, drag.y, drag.heading, pick.via);
+        } else {
+            AI.active = null;
+            setTargetCall(drag.x, drag.y, drag.heading);
+        }
         setDrag(null);
     };
     const rotate = () => {
@@ -375,7 +520,13 @@ function FieldMap() {
         if (pose) {
             const [pu, pv] = fieldToSvg(pose.x, pose.y, rot);
             // the route the robot takes (around the center structure), not a straight line
-            const pieces = setup ? [[[pose.x, pose.y], [target.x, target.y]]] : planSmooth(planRoute(pose.x, pose.y, target.x, target.y));
+            // the AI's chosen route while it drives; a live AI preview while dragging
+            const ai = aiSettings();
+            const active = AI.active && !drag && Math.hypot(AI.active.x - target.x, AI.active.y - target.y) < 0.5 ? AI.active : null;
+            const pieces = setup ? [[[pose.x, pose.y], [target.x, target.y]]]
+                : active ? active.pieces
+                : ai.enabled ? aiChoose(pose, target.x, target.y, target.heading, false).pieces
+                : planSmooth(planRoute(pose.x, pose.y, target.x, target.y));
             const sv = (p) => fieldToSvg(p[0], p[1], rot).join(" ");
             const d = "M " + sv(pieces[0][0]) + " " + pieces.map((pc) => pc.length === 2 ? "L " + sv(pc[1]) : "Q " + sv(pc[1]) + " " + sv(pc[2])).join(" ");
             parts.push(h("path", { key: "path", d, fill: "none", stroke: "#ffb020", strokeWidth: 0.8, strokeDasharray: "3 2", strokeLinejoin: "round" }));
@@ -449,6 +600,21 @@ function FieldMap() {
                 ...cells.map((i, cell) => cornerButton(i, cell))));
     };
 
+    const aiPanel = () => {
+        const ai = aiSettings(), m = AI.model, last = AI.last, a = AI.active;
+        const toggle = (label, on, onClick) => smallButton(label, onClick, {
+            flex: 1, margin: "0 4px", fontSize: 15, padding: "10px 6px", background: on ? "#2e7d32" : "#3d4450",
+        });
+        let status = `learned from ${m.n} drive${m.n === 1 ? "" : "s"}`;
+        if (a && !a.done) status = `picked 1 of ${a.options} routes, ~${a.predicted.toFixed(1)} s \u00b7 ` + status;
+        else if (last) status = `last ${last.actual.toFixed(1)} s (guessed ${last.predicted.toFixed(1)}) \u00b7 ` + status;
+        return h("div", { style: { margin: "4px 0" } },
+            line("Route AI", ai.enabled ? status : "off (shortest route)"),
+            h("div", { style: { display: "flex", margin: "4px -4px 0" } },
+                toggle(ai.enabled ? "AI routes: on" : "AI routes: off", ai.enabled, () => aiSetSettings({ ...ai, enabled: !ai.enabled })),
+                toggle(ai.practice ? "Practice: on" : "Practice: off", ai.practice && ai.enabled, () => aiSetSettings({ ...ai, practice: !ai.practice }))));
+    };
+
     const line = (label, value) => h("div", { style: { fontSize: 18, margin: "4px 0", color: "#c7ccd4" } },
         h("span", { style: { color: "#8b929c" } }, label + "  "), value);
 
@@ -468,6 +634,7 @@ function FieldMap() {
             h("div", { style: { fontSize: 15, color: setup ? "#d9b8ff" : "#8b929c", margin: "10px 0 6px" } }, setup
                 ? "Robot is in INIT. Pick alliance + corner, or tap the map where the robot is (drag = facing)."
                 : "Tap = drive there. Drag = drive there and face that way. Any stick = driver takes over."),
+            !setup && aiPanel(),
             setup ? setupPanel() : panelButton("STOP", () => clearTargetCall(), "#c62828"),
             setup ? smallButton(`Rotate map (${rot}°)`, rotate) : panelButton(`Rotate map (${rot}°)`, rotate),
             setup ? smallButton("Screen off", () => toggleScreen$1()) : panelButton("Screen off", () => toggleScreen$1())));
@@ -866,6 +1033,7 @@ var index = definePlugin(() => {
     });
     routerHook.addGlobalComponent("FtcDeckControllerBlanker", ScreenBlanker);
     routerHook.addGlobalComponent("FtcDeckControllerRobotMap", FieldMap);
+    const aiListener = addEventListener("robot", aiOnRobot);
     const errorListener = addEventListener("error", (message) => {
         toaster.toast({ title: "FTC Deck Controller", body: message });
     });
@@ -881,6 +1049,7 @@ var index = definePlugin(() => {
             disposeBlanker();
             removeEventListener("state", stateListener);
             removeEventListener("error", errorListener);
+            removeEventListener("robot", aiListener);
         },
     };
 });

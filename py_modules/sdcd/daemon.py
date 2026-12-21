@@ -7,7 +7,7 @@ Talks to the Decky plugin over stdio using JSON lines:
                    {"cmd": "forget", "address": str}
                    {"cmd": "options", "screen_off": bool, "pad_haptics": bool, "qam_to_host": bool,
                     "keep_awake": bool, "switch_deck_layout": bool, "robot_map": bool}
-                   {"cmd": "target", "x": float, "y": float, "heading": float | null}  (FTC robot)
+                   {"cmd": "target", "x": float, "y": float, "heading": float | null, "via": int | null}  (FTC robot)
                    {"cmd": "clear_target"}
                    {"cmd": "setup", "alliance": "RED" | "BLUE"} or {"cmd": "setup", "corner": 0..3}
   stdout events:   {"type": "state", ...} | {"type": "error", "message": str}
@@ -184,8 +184,10 @@ class Daemon:
             elif cmd == "target":
                 try:
                     heading = msg.get("heading")
+                    via = msg.get("via")
                     self.robot.set_target(float(msg["x"]), float(msg["y"]),
-                                          None if heading is None else float(heading))
+                                          None if heading is None else float(heading),
+                                          int(via) if isinstance(via, (int, float)) else None)
                 except (KeyError, TypeError, ValueError):
                     pass
                 if self.link:

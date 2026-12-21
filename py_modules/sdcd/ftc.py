@@ -37,6 +37,16 @@ CMD_LEVELS = 16
 CMD_RED, CMD_BLUE, CMD_CORNER0 = 1, 2, 3
 # A button stays pressed until the robot shows it took it, or this long (s).
 CMD_TIMEOUT = 1.5
+# RESULT frame: R = 1xxx0011, G = route's first turn point the robot used (0 = shortest),
+# B = last Deck drive time in 0.05 s (0 = still driving).
+RESULT_MAGIC = 0b0011
+# Route choice: sent with a tap as buttons. L3 + R3 = "data", then v = hat + 6 * Share +
+# 12 * Options, hat 0..5 = none, right, down-right, down, down-left, left (never up).
+# DS4 hat values for those: 8 = none, 2 = E, 3 = SE, 4 = S, 5 = SW, 6 = W.
+ROUTE_HAT = (8, 2, 3, 4, 5, 6)
+ROUTE_MAX = 23
+# Hold the route buttons this long after a tap (or until the robot shows it's driving).
+ROUTE_HOLD = 0.6
 
 
 @dataclass
@@ -50,6 +60,12 @@ class RobotPose:
 class RobotSetup:
     alliance: Optional[str]   # "RED", "BLUE" or None
     corner: Optional[int]     # 0..3 or None
+
+
+@dataclass
+class RobotResult:
+    via: int                  # first turn point the robot's route used (0 = shortest)
+    seconds: Optional[float]  # last Deck drive's time, None while driving
 
 
 @dataclass
@@ -82,6 +98,8 @@ def decode_frame(r: int, g: int, b: int):
 
     if r & 0x80 == 0:
         return RobotPose(inches(g), inches(b), (r & 0x7F) / 128.0 * 360.0)
+    if r & 0x0F == RESULT_MAGIC:
+        return RobotResult(g, b / 20.0 if b else None)
     if r & 0x0F == SETUP_MAGIC:
         return RobotSetup(ALLIANCES.get(g), b - 1 if 1 <= b <= 4 else None)
     if r & 0x0F != STATUS_MAGIC:
@@ -117,6 +135,11 @@ def command_to_touch(cmd: int) -> Tuple[int, int]:
     return round(cmd / CMD_LEVELS * (TOUCH_W - 1)), (TOUCH_H - 1) // 2
 
 
+def route_buttons(v: int) -> Tuple[int, bool, bool]:
+    """Route choice v (0..23) -> (DS4 hat value, Share, Options). L3 + R3 go with it."""
+    return ROUTE_HAT[v % 6], bool((v // 6) & 1), bool((v // 12) & 1)
+
+
 def ds4_touch_bytes(finger: Optional[Tuple[int, int]], touch_id: int) -> bytes:
     """One DualShock 4 touch point (4 bytes): bit 7 of byte 0 set = NOT touching, bits 0..6 =
     touch id, then 12-bit x and 12-bit y."""
@@ -137,6 +160,8 @@ class RobotLink:
         self._target_time = 0.0
         self.frames = 0
         self.setup: Optional[RobotSetup] = None
+        self.result: Optional[RobotResult] = None
+        self._via: Optional[int] = None  # route choice sent with the current tap
         self._command: Optional[Tuple[int, float]] = None  # (button, time sent)
 
     def on_output_report(self, report: bytes):
@@ -156,6 +181,8 @@ class RobotLink:
                         and math.hypot(frame.target_x - self._target[0],
                                        frame.target_y - self._target[1]) < SETUP_ACK_IN):
                     self._target = None
+            elif isinstance(frame, RobotResult):
+                self.result = frame
             elif isinstance(frame, RobotSetup):
                 self.setup = frame
                 if self._command is not None and self._command_done(frame):
@@ -201,12 +228,30 @@ class RobotLink:
         with self._lock:
             return self._connected()
 
-    def set_target(self, x_in: float, y_in: float, heading_deg: Optional[float] = None):
+    def set_target(self, x_in: float, y_in: float, heading_deg: Optional[float] = None,
+                   via: Optional[int] = None):
         with self._lock:
+            self._via = via if via is not None and 0 <= via <= ROUTE_MAX else None
             self._target = (float(x_in), float(y_in), None if heading_deg is None else float(heading_deg))
             self._touch_id = (self._touch_id + 1) & 0x7F
             self._target_time = time.monotonic()
             self._command = None
+
+    def route_buttons(self) -> Optional[Tuple[int, bool, bool]]:
+        """(hat, share, options) to send with L3 + R3 right now, or None. Held for ROUTE_HOLD
+        after a tap, or until the robot reports it's driving to it."""
+        with self._lock:
+            if self._via is None or self._target is None:
+                return None
+            age = time.monotonic() - self._target_time
+            s = self.status
+            started = (s is not None and s.state in ("DRIVING", "ARRIVED") and s.target_x is not None
+                       and self.last_status_time > self._target_time + 0.1
+                       and math.hypot(s.target_x - self._target[0], s.target_y - self._target[1]) < 3)
+            if age > ROUTE_HOLD or started:
+                self._via = None
+                return None
+            return route_buttons(self._via)
 
     def clear_target(self):
         with self._lock:
@@ -237,6 +282,8 @@ class RobotLink:
                 "alliance": self.setup.alliance if connected and self.setup else None,
                 "corner": self.setup.corner if connected and self.setup else None,
                 "pending": self._command[0] if self._command else None,
+                "result": None if not (connected and self.result) else
+                {"via": self.result.via, "seconds": self.result.seconds},
                 "target": None if self._target is None else
                 {"x": self._target[0], "y": self._target[1], "heading": self._target[2]},
             }
@@ -293,4 +340,20 @@ if __name__ == "__main__":
     link.send_corner(1)
     link._command = (link._command[0], time.monotonic() - CMD_TIMEOUT - 0.1)
     assert link.touch_fingers()[1] is None  # timed out
+
+    # Route AI: buttons with the tap, decoded the way DeckLink.readRouteChoice does
+    def robot_decode(hat, share, options):
+        right = hat in (1, 2, 3); down = hat in (3, 4, 5); left = hat in (5, 6, 7); up = hat in (0, 1, 7)
+        assert not up, "never d-pad up"
+        h = 2 if right and down else 4 if left and down else 1 if right else 5 if left else 3 if down else 0
+        return h + (6 if share else 0) + (12 if options else 0)
+    for v in range(ROUTE_MAX + 1):
+        assert robot_decode(*route_buttons(v)) == v, v
+    link.set_target(100, 30, None, via=7)
+    assert link.route_buttons() == route_buttons(7)
+    link._target_time -= ROUTE_HOLD + 0.1
+    assert link.route_buttons() is None  # let go after a moment
+    r = decode_frame(0x80 | RESULT_MAGIC, 7, 47)
+    assert isinstance(r, RobotResult) and r.via == 7 and abs(r.seconds - 2.35) < 1e-9, r
+    assert decode_frame(0x80 | RESULT_MAGIC, 0, 0).seconds is None
     print("ok")
